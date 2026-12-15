@@ -40,6 +40,7 @@ function cleanPrice(raw: string): number | null {
 
 type ScrapeResult =
   | { status: 'ok'; price_aud: number; in_stock: boolean; source: 'buybox' | 'fallback' }
+  | { status: 'unavailable' }
   | { status: 'blocked' }
   | { status: 'no-price' }
   | { status: 'error'; reason: string };
@@ -85,6 +86,19 @@ export function extractFallbackPrice(html: string): number | null {
   return null;
 }
 
+/**
+ * True when the listing itself says it can't be bought ("Currently
+ * unavailable", "Temporarily out of stock"). Only the availability and
+ * out-of-stock blocks are checked, because the same words appear in
+ * carousels for other products.
+ */
+export function isUnavailable(html: string): boolean {
+  if (/id="outOfStock"/.test(html)) return true;
+  const at = html.indexOf('id="availability"');
+  if (at === -1) return false;
+  return /currently unavailable|temporarily out of stock|out of stock/i.test(html.slice(at, at + 1500));
+}
+
 export function isBlockedPage(html: string): boolean {
   return /captcha|Type the characters you see|api-services-support@amazon\.com|To discuss automated access/i.test(html);
 }
@@ -110,17 +124,18 @@ async function scrapeAmazonPrice(url: string): Promise<ScrapeResult> {
     return { status: 'error', reason: e instanceof Error ? e.message : String(e) };
   }
 
+  // An unavailable listing has no buy box. Any price on the page then
+  // belongs to a sponsored or "similar items" product, so don't take one.
+  if (isUnavailable(html)) return { status: 'unavailable' };
+
   const buybox = extractBuyBoxPrice(html);
   const price = buybox ?? extractFallbackPrice(html);
   if (price === null) return { status: isBlockedPage(html) ? 'blocked' : 'no-price' };
 
-  const outOfStock = /currently unavailable|out of stock|temporarily out/i.test(html);
-  const inStock = /In Stock|Add to Cart|Buy Now/i.test(html);
-
   return {
     status: 'ok',
     price_aud: price,
-    in_stock: inStock || !outOfStock,
+    in_stock: true,
     source: buybox !== null ? 'buybox' : 'fallback',
   };
 }
@@ -150,7 +165,7 @@ async function main() {
   // Get all products with Amazon URLs
   const { data: products, error: productsErr } = await supabase
     .from('retailer_prices')
-    .select('id, product_table, product_id, retailer, url, price_usd')
+    .select('id, product_table, product_id, retailer, url, price_usd, in_stock')
     .eq('retailer', 'amazon')
     .order('product_table');
 
@@ -169,6 +184,7 @@ async function main() {
   let unchanged = 0;
   let failed = 0;
   let blocked = 0;
+  let unavailable = 0;
   let suspect = 0;
   let priceChanges = 0;
 
@@ -186,6 +202,30 @@ async function main() {
 
     if (result.status === 'blocked') {
       blocked++;
+      continue;
+    }
+    if (result.status === 'unavailable') {
+      // Keep the last known price, but stop advertising it as buyable.
+      unavailable++;
+      const { error: stockErr } = await supabase
+        .from('retailer_prices')
+        .update({ in_stock: false, stock_label: 'unavailable', checked_at: new Date().toISOString() })
+        .eq('id', row.id);
+      if (stockErr) {
+        failed++;
+        console.warn(`   ! ${name}: stock update failed: ${stockErr.message}`);
+        continue;
+      }
+      if (row.in_stock) {
+        const { error: logErr } = await supabase.from('changelog').insert({
+          kind: 'price',
+          product_table: row.product_table,
+          product_id: row.product_id,
+          summary: `${name}: amazon now unavailable`,
+          actor: 'cron/fetch-prices',
+        });
+        if (logErr) console.warn(`   ! ${name}: changelog insert failed: ${logErr.message}`);
+      }
       continue;
     }
     if (result.status !== 'ok') {
@@ -268,6 +308,7 @@ async function main() {
   console.log(`  updated: ${updated}`);
   console.log(`  unchanged: ${unchanged}`);
   console.log(`  failed: ${failed}`);
+  console.log(`  unavailable on Amazon: ${unavailable}`);
   console.log(`  blocked by Amazon: ${blocked}`);
   console.log(`  suspect (ignored): ${suspect}`);
   console.log(`  price changes logged: ${priceChanges}`);
