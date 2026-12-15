@@ -122,7 +122,7 @@ interface ValidatedProduct {
 }
 
 interface ExtractedSpecs {
-  our_rating: number;
+  our_rating: number | null; // null = model gave no rating; never publish with a made-up score
   tagline: string;
   spec_confidence: number;
   // shoes
@@ -406,25 +406,57 @@ export async function discoverFromAmazon(): Promise<RawDiscovery[]> {
 
 // ── Phase 2: Deduplication ────────────────────────────────────────
 
-async function getExistingSlugs(): Promise<{ exact: Set<string>; normalized: Map<string, string> }> {
+// Different names for the same brand, mapped to the name our slugs use.
+const KEY_BRAND_ALIASES: Array<[RegExp, string]> = [
+  [/\bscience in sport\b/g, 'sis'],
+  [/\bgu energy( labs)?\b/g, 'gu'],
+  [/\bprecision fuel (and )?hydration\b/g, 'precision fuel'],
+  [/\bprecision hydration\b/g, 'precision fuel'],
+  [/\bclif bar( and company)?\b/g, 'clif'],
+  [/\bskratch labs\b/g, 'skratch'],
+  [/\bthe north face\b/g, 'tnf'],
+  [/\btopo athletic\b/g, 'topo'],
+];
+// Words that don't tell two products apart ("GU Energy Original Gel" = "GU Original Gel").
+const FILLER_TOKENS = new Set(['energy', 'labs', 'nutrition', 'original', 'running', 'shoe', 'shoes', 'mens', 'men', 'womens', 'the', 'and', 'co', 'company']);
+
+/** Brand-alias-aware, order-independent key for a product name or slug. */
+export function productKey(name: string): string {
+  let t = name.toLowerCase().replace(/&/g, ' and ').replace(/['’]/g, '').replace(/[^a-z0-9]+/g, ' ');
+  for (const [re, to] of KEY_BRAND_ALIASES) t = t.replace(re, to);
+  t = t.replace(/\b(caffeine|caffeinated|caff)\b/g, 'caf');
+  t = t.replace(/\b([a-z]{1,3}) (\d+)\b/g, '$1$2'); // "PF 30" = "PF30"
+  const tokens = t.split(' ').filter(w => w && !FILLER_TOKENS.has(w));
+  return [...new Set(tokens)].sort().join(' ');
+}
+
+type ExistingProducts = { exact: Set<string>; normalized: Map<string, string>; keys: Map<string, string> };
+
+async function getExistingSlugs(): Promise<ExistingProducts> {
   const exact = new Set<string>();
   const normalized = new Map<string, string>();
+  const keys = new Map<string, string>();
   const normalize = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 
+  // Unpublished rows count too: their slugs are taken.
   for (const table of ['shoes', 'vests', 'gels'] as const) {
-    const { data } = await supabase.from(table).select('slug').eq('published', true);
+    const { data, error } = await supabase.from(table).select('slug');
+    if (error) throw new Error(`loading ${table} slugs: ${error.message}`);
     for (const row of data ?? []) {
       exact.add(row.slug);
       normalized.set(normalize(row.slug), row.slug);
+      keys.set(productKey(row.slug.replace(/-/g, ' ')), row.slug);
     }
   }
-  return { exact, normalized };
+  return { exact, normalized, keys };
 }
 
-function isDuplicate(slug: string, existing: { exact: Set<string>; normalized: Map<string, string> }): string | null {
+function isDuplicate(slug: string, existing: ExistingProducts): string | null {
   if (existing.exact.has(slug)) return 'exact match';
   const norm = slug.toLowerCase().replace(/[^a-z0-9]/g, '');
   if (existing.normalized.has(norm)) return `normalized match: ${existing.normalized.get(norm)}`;
+  const key = productKey(slug.replace(/-/g, ' '));
+  if (existing.keys.has(key)) return `same product: ${existing.keys.get(key)}`;
   // Near-match check
   for (const [n, orig] of existing.normalized) {
     if (Math.abs(n.length - norm.length) <= 3 && levenshtein(norm, n) < 3) {
@@ -505,7 +537,7 @@ Reply with a single JSON object whose keys are exactly the field names above (nu
   try {
     const response = await ai.chat.completions.create({
       model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
-      max_tokens: 1500,
+      max_tokens: 4000, // flash spends tokens reasoning before the JSON
       temperature: 0.1,
       response_format: { type: 'json_object' },
       messages: [{ role: 'user', content: prompt }],
@@ -527,7 +559,7 @@ Reply with a single JSON object whose keys are exactly the field names above (nu
     }
 
     return {
-      our_rating: typeof s.our_rating === 'number' ? Math.min(10, Math.max(1, s.our_rating)) : 4.0,
+      our_rating: typeof s.our_rating === 'number' ? Math.min(10, Math.max(1, s.our_rating)) : null,
       tagline: typeof s.tagline === 'string' ? s.tagline : '',
       spec_confidence: total > 0 ? filled / total : 0.3,
       // shoes
@@ -852,10 +884,12 @@ async function main() {
   const existing = await getExistingSlugs();
   console.log(`   ${existing.exact.size} existing slugs in DB`);
 
+  const seenKeys = new Set<string>();
   const novel = discoveries.filter(d => {
     const slug = slugify(d.brand, d.model);
-    const dup = isDuplicate(slug, existing);
-    if (dup) { run.deduplicated++; return false; }
+    const key = productKey(`${d.brand} ${d.model}`);
+    if (isDuplicate(slug, existing) || seenKeys.has(key)) { run.deduplicated++; return false; }
+    seenKeys.add(key);
     return true;
   });
   console.log(`   ${novel.length} novel candidates\n`);
@@ -877,7 +911,13 @@ async function main() {
     process.stdout.write(`   ${d.raw_name} ... `);
     await sleep(DELAY);
     const v = await validateProduct(d);
-    if (v && v.confidence >= minConfidence) {
+    // The validator may clean up the name, so check for duplicates again.
+    const dupAfter = v ? isDuplicate(v.slug, existing) : null;
+    const keyAfter = v ? productKey(`${v.brand} ${v.model}`) : '';
+    if (v && (dupAfter || validated.some(x => productKey(`${x.v.brand} ${x.v.model}`) === keyAfter))) {
+      run.deduplicated++;
+      console.log(`✗ duplicate (${dupAfter ?? 'already in this batch'})`);
+    } else if (v && v.confidence >= minConfidence) {
       run.validated++;
       validated.push({ v, discovery: d });
       console.log(`✓ ${v.table} (${(v.confidence * 100).toFixed(0)}%)`);
@@ -897,7 +937,10 @@ async function main() {
     process.stdout.write(`   ${v.brand} ${v.model} ... `);
     await sleep(DELAY);
     const specs = await extractSpecs(v);
-    if (specs && meetsMinSpecs(specs, v.table)) {
+    if (specs && specs.our_rating === null) {
+      console.log('⚠ no rating in reply — queued for review');
+      pendingReview.push({ v, discovery, specs, reason: 'no rating' });
+    } else if (specs && meetsMinSpecs(specs, v.table)) {
       run.specs_extracted++;
       withSpecs.push({ v, discovery, specs });
       console.log(`✓ ${(specs.spec_confidence * 100).toFixed(0)}% spec coverage · rating ${specs.our_rating}/10`);
