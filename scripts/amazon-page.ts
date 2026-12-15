@@ -147,23 +147,48 @@ export function readListing(html: string): ScrapeResult {
 
 // ── Search results ────────────────────────────────────────────────
 
+export type SearchResult = { asin: string; title: string; sponsored: boolean };
+
+/**
+ * Result cards on a search page, in page order. Amazon (Dec 2026) puts the
+ * brand in its own small <h2> and the product name in a second <h2
+ * aria-label="..."> inside the result link, so the title is both joined.
+ * Older cards with a single title <h2> still parse.
+ */
+export function searchResults(searchHtml: string): SearchResult[] {
+  const out: SearchResult[] = [];
+  const re = /<div[^>]*data-asin="(B[A-Z0-9]{9})"[^>]*data-component-type="s-search-result"[^>]*>/g;
+  const starts = [...searchHtml.matchAll(re)];
+  for (let i = 0; i < starts.length; i++) {
+    const asin = starts[i][1];
+    if (out.some((r) => r.asin === asin)) continue;
+    const from = starts[i].index!;
+    const to = i + 1 < starts.length ? starts[i + 1].index! : from + 20000;
+    const card = searchHtml.slice(from, to);
+    const headings = [...card.matchAll(/<h2([^>]*)>([\s\S]*?)<\/h2>/gi)].map((m) => {
+      const label = /aria-label="([^"]*)"/i.exec(m[1])?.[1];
+      return decodeEntities(label ?? m[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    }).filter(Boolean);
+    // Skip the brand heading when the name already starts with it.
+    const title = headings.length > 1 && headings[1].toLowerCase().startsWith(headings[0].toLowerCase())
+      ? headings.slice(1).join(' ')
+      : headings.join(' ');
+    out.push({ asin, title, sponsored: /AdHolder|puis-sponsored-label|>Sponsored</i.test(card) });
+  }
+  return out;
+}
+
 /**
  * ASINs of organic (non-sponsored) results, in page order. Sponsored results
  * are often a different product or an unrelated variant.
  */
 export function organicAsins(searchHtml: string): string[] {
-  const out: string[] = [];
-  const re = /<div[^>]*data-asin="(B[A-Z0-9]{9})"[^>]*data-component-type="s-search-result"[^>]*>/g;
-  const starts = [...searchHtml.matchAll(re)];
-  for (let i = 0; i < starts.length; i++) {
-    const from = starts[i].index!;
-    const to = i + 1 < starts.length ? starts[i + 1].index! : from + 20000;
-    const card = searchHtml.slice(from, to);
-    if (/AdHolder|puis-sponsored-label|>Sponsored</i.test(card)) continue;
-    const asin = starts[i][1];
-    if (!out.includes(asin)) out.push(asin);
-  }
-  return out;
+  return searchResults(searchHtml).filter((r) => !r.sponsored).map((r) => r.asin);
+}
+
+/** True for a women's listing: "Women's", "Womens", "Women’s", "Ladies". */
+export function isWomensTitle(title: string): boolean {
+  return /\bwom[ae]n(?:['’]?s)?\b|\bladies\b/i.test(title);
 }
 
 // ── Matching a listing to a product ───────────────────────────────
@@ -242,7 +267,13 @@ export async function findInStockListing(
 
   // Prefer men's or unisex listings; keep a women's match as a fallback.
   let womens: Listing | null = null;
-  let asins = organicAsins(search.html);
+  const organic = searchResults(search.html).filter((r) => !r.sponsored);
+  // Check men's and unisex cards first: when women's listings fill the top
+  // of the results, the men's one could otherwise fall outside maxTries.
+  let asins = [
+    ...organic.filter((r) => !isWomensTitle(r.title)),
+    ...organic.filter((r) => isWomensTitle(r.title)),
+  ].map((r) => r.asin);
   // Fall back to any product link if Amazon changed the result markup; the
   // title check below still rejects other products.
   if (asins.length === 0) {
@@ -266,7 +297,7 @@ export async function findInStockListing(
       price_aud: listing.price_aud,
       imageUrl: extractImageUrl(page.html),
     };
-    if (!/\bwomen'?s?\b/i.test(title)) return found;
+    if (!isWomensTitle(title)) return found;
     womens ??= found;
   }
   return womens;

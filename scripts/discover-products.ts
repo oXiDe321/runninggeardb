@@ -15,7 +15,9 @@ import { createClient } from '@supabase/supabase-js';
 import OpenAI from 'openai';
 import * as fs from 'fs';
 import * as path from 'path';
-import { findInStockListing } from './amazon-page';
+import {
+  fetchAmazonPage, findInStockListing, isBlockedPage, productUrl, searchResults,
+} from './amazon-page';
 
 dotenv.config({ path: '.env.local' });
 
@@ -35,9 +37,7 @@ const ai = new OpenAI({
 // ── Config ─────────────────────────────────────────────────────────
 
 const DELAY = 2500;
-const AFFILIATE_TAG = 'trailgear-22';
 const AMAZON_BASE = 'www.amazon.com.au';
-const REDDIT_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const USD_TO_AUD = 1.55; // Convert DeepSeek USD prices to AUD for DB
 
 const KNOWN_BRANDS = [
@@ -157,31 +157,6 @@ interface DiscoveryRun {
 
 function sleep(ms: number) { return new Promise(r => setTimeout(r, ms)); }
 
-async function fetchWithRetry(url: string, maxRetries = 3): Promise<string> {
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    try {
-      const res = await fetch(url, {
-        headers: { 'User-Agent': REDDIT_UA, 'Accept-Language': 'en-AU,en;q=0.9' },
-        signal: AbortSignal.timeout(15000),
-      });
-      if (res.status === 429) {
-        const wait = (attempt + 1) * 5000;
-        await sleep(wait);
-        continue;
-      }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return await res.text();
-    } catch (err: any) {
-      if (attempt < maxRetries - 1) {
-        await sleep(3000);
-        continue;
-      }
-      throw err;
-    }
-  }
-  throw new Error('Max retries exceeded');
-}
-
 function slugify(brand: string, model: string): string {
   return `${brand}-${model}`
     .toLowerCase()
@@ -264,87 +239,159 @@ function extractProductName(title: string): { brand: string; model: string; raw_
 
 // ── Phase 1: Discovery ────────────────────────────────────────────
 
-async function fetchHtml(url: string): Promise<string> {
-  const res = await fetch(url, { headers: { 'User-Agent': REDDIT_UA, 'Accept-Language': 'en-AU,en;q=0.9' }, signal: AbortSignal.timeout(15000) });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.text();
+// Reddit asks API clients for a unique, descriptive User-Agent.
+const REDDIT_API_UA = 'node:runninggeardb-discovery:1.1 (+https://runninggeardb.com)';
+
+/**
+ * App-only OAuth token when REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET are
+ * set (a "script" app at reddit.com/prefs/apps). Reddit refuses most
+ * logged-out requests from servers, so without one the public JSON
+ * endpoints often answer 403.
+ */
+async function redditToken(): Promise<string | null> {
+  const id = process.env.REDDIT_CLIENT_ID;
+  const secret = process.env.REDDIT_CLIENT_SECRET;
+  if (!id || !secret) return null;
+  try {
+    const res = await fetch('https://www.reddit.com/api/v1/access_token', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${id}:${secret}`).toString('base64')}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': REDDIT_API_UA,
+      },
+      body: 'grant_type=client_credentials',
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) {
+      console.warn(`   ⚠ Reddit token request failed: HTTP ${res.status}`);
+      return null;
+    }
+    const json = (await res.json()) as { access_token?: string };
+    return json.access_token ?? null;
+  } catch (e) {
+    console.warn(`   ⚠ Reddit token request failed: ${e instanceof Error ? e.message : e}`);
+    return null;
+  }
 }
 
-async function discoverFromReddit(): Promise<RawDiscovery[]> {
+type RedditListing = { data?: { children?: Array<{ data?: { title?: string; permalink?: string } }> } };
+
+export async function discoverFromReddit(): Promise<RawDiscovery[]> {
   const results: RawDiscovery[] = [];
   const seen = new Set<string>();
+  const token = await redditToken();
+  const base = token ? 'https://oauth.reddit.com' : 'https://www.reddit.com';
+  const suffix = token ? '' : '.json';
+  console.log(`   Reddit via ${token ? 'OAuth API' : 'public JSON (no REDDIT_CLIENT_ID set)'}`);
 
+  let failures = 0;
+  let requests = 0;
   for (const sub of SUBREDDITS) {
-    for (const query of REDDIT_QUERIES.slice(0, 6)) { // Use top 6 queries to reduce requests
+    for (const query of REDDIT_QUERIES.slice(0, 6)) {
+      const url = `${base}/r/${sub}/search${suffix}?q=${encodeURIComponent(query)}&restrict_sr=1&sort=new&t=month&limit=50&raw_json=1`;
+      requests++;
       try {
-        await sleep(DELAY * 2); // Longer delay for Reddit
-        const searchUrl = `https://old.reddit.com/r/${sub}/search?q=${encodeURIComponent(query)}&restrict_sr=on&sort=new&t=month`;
-        const html = await fetchWithRetry(searchUrl);
-
-        // Extract search result titles and links from old.reddit.com
-        // Reddit returns full URLs (https://old.reddit.com/r/...) or relative (/r/...)
-        const linkRegex = /<a[^>]*href="(https?:\/\/old\.reddit\.com)?(\/r\/[^"]+)"[^>]*class="[^"]*search-title[^"]*"[^>]*>([\s\S]*?)<\/a>/gi;
-        let m;
-        while ((m = linkRegex.exec(html)) !== null) {
-          const link = m[2]; // /r/sub/comments/.../slug/
-          const title = m[3].replace(/<[^>]+>/g, '').trim();
-          const key = `${sub}:${link}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-
-          const extracted = extractProductName(title);
-          if (extracted) {
-            results.push({
-              source: `r/${sub}`,
-              source_url: `https://www.reddit.com${link}`,
-              raw_name: extracted.raw_name,
-              brand: extracted.brand,
-              model: extracted.model,
-              table_hint: keywordClassify(title + ' ' + extracted.raw_name),
-            });
+        await sleep(DELAY);
+        const res = await fetch(url, {
+          headers: {
+            'User-Agent': REDDIT_API_UA,
+            Accept: 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          redirect: 'manual', // a redirect here is to the login page
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!res.ok) {
+          failures++;
+          console.warn(`   ⚠ Reddit r/${sub} "${query}": HTTP ${res.status}`);
+          // Refused outright (403/401/redirect): the rest will be too.
+          if ([401, 403].includes(res.status) || (res.status >= 300 && res.status < 400)) {
+            console.warn('   ⚠ Reddit refused the request; skipping the remaining Reddit searches.');
+            return results;
           }
+          continue;
         }
-      } catch {
-        // silent — Reddit rate limits happen, move to next query
+        const json = (await res.json()) as RedditListing;
+        for (const child of json.data?.children ?? []) {
+          const title = child.data?.title?.trim();
+          const link = child.data?.permalink;
+          if (!title || !link || seen.has(link)) continue;
+          seen.add(link);
+          const extracted = extractProductName(title);
+          if (!extracted) continue;
+          results.push({
+            source: `r/${sub}`,
+            source_url: `https://www.reddit.com${link}`,
+            raw_name: extracted.raw_name,
+            brand: extracted.brand,
+            model: extracted.model,
+            table_hint: keywordClassify(title + ' ' + extracted.raw_name),
+          });
+        }
+      } catch (e) {
+        failures++;
+        console.warn(`   ⚠ Reddit r/${sub} "${query}": ${e instanceof Error ? e.message : e}`);
       }
     }
   }
+  if (failures) console.warn(`   ⚠ Reddit: ${failures} of ${requests} searches failed`);
   return results;
 }
 
-async function discoverFromAmazon(): Promise<RawDiscovery[]> {
+// Words in Amazon titles that aren't part of the model name.
+const AMAZON_NOISE = /\b(?:men'?s|mens|women'?s|womens|unisex|adult|kids'?|running|trail|road|shoes?|sneakers?|trainers?|athletic|sports?|hydration|vests?|packs?|energy|gels?|chews?|new|release|lightweight|cushioned|comfortable|comfort|casual|lifestyle|performance|walking|hiking|gym|and|with|for)\b/gi;
+
+/**
+ * Brand and model from an Amazon result title such as "Men's Fresh Foam X
+ * 1080 V14 Running Shoe, Black, 10 US". Cuts at the first separator (size,
+ * colour and pack size follow it) and drops generic words.
+ */
+export function amazonProductName(title: string): { brand: string; model: string; raw_name: string } | null {
+  const head = title.split(/\s*(?:,|\||\(|\[|\s-\s|\s–\s|\b(?:box|pack|case) of\b|\bcompatible\b|\b\d+\s*x\s)\s*/i)[0];
+  const found = extractProductName(head.replace(/\b(?:men'?s|mens|women'?s|womens|unisex)\b/gi, ' '));
+  if (!found) return null;
+  const model = found.model.replace(AMAZON_NOISE, ' ').replace(/\s+/g, ' ').trim();
+  // Needs a real name, not just a product code or a lone word like "Pro".
+  if (model.length < 3 || !/[a-z]{3}/i.test(model)) return null;
+  return { brand: found.brand, model, raw_name: `${found.brand} ${model}` };
+}
+
+export async function discoverFromAmazon(): Promise<RawDiscovery[]> {
   const results: RawDiscovery[] = [];
   const seen = new Set<string>();
 
   for (const query of AMAZON_SEARCHES) {
-    try {
-      await sleep(DELAY * 2);
-      const searchUrl = `https://${AMAZON_BASE}/s?k=${encodeURIComponent(query)}&tag=${AFFILIATE_TAG}`;
-      const html = await fetchWithRetry(searchUrl);
-
-      // Extract ASIN + title from search results
-      const productRe = /data-asin="(B[A-Z0-9]{9})"[^>]*>[\s\S]*?<h2[^>]*>\s*<a[^>]*>\s*<span[^>]*>([^<]+)<\/span>/gi;
-      let m;
-      while ((m = productRe.exec(html)) !== null) {
-        const asin = m[1];
-        const title = m[2].trim();
-        if (seen.has(asin)) continue;
-        seen.add(asin);
-
-        const extracted = extractProductName(title);
-        if (extracted) {
-          results.push({
-            source: 'amazon-search',
-            source_url: `https://${AMAZON_BASE}/dp/${asin}?tag=${AFFILIATE_TAG}`,
-            raw_name: extracted.raw_name,
-            brand: extracted.brand,
-            model: extracted.model,
-            table_hint: keywordClassify(title + ' ' + extracted.raw_name) || 'shoes',
-            asin,
-          });
-        }
-      }
-    } catch { /* skip */ }
+    await sleep(DELAY);
+    const page = await fetchAmazonPage(`https://${AMAZON_BASE}/s?k=${encodeURIComponent(query)}`);
+    if (page.status !== 'ok') {
+      console.warn(`   ⚠ Amazon "${query}": ${page.status === 'error' ? page.reason : page.status}`);
+      continue;
+    }
+    if (isBlockedPage(page.html)) {
+      console.warn(`   ⚠ Amazon "${query}": captcha page`);
+      continue;
+    }
+    const cards = searchResults(page.html).filter((r) => !r.sponsored);
+    if (cards.length === 0) {
+      console.warn(`   ⚠ Amazon "${query}": no result cards parsed (markup change?)`);
+      continue;
+    }
+    for (const { asin, title } of cards) {
+      if (seen.has(asin)) continue;
+      seen.add(asin);
+      const extracted = amazonProductName(title);
+      if (!extracted) continue;
+      results.push({
+        source: 'amazon-search',
+        source_url: productUrl(asin),
+        raw_name: extracted.raw_name,
+        brand: extracted.brand,
+        model: extracted.model,
+        table_hint: keywordClassify(`${query} ${title}`) || 'shoes',
+        asin,
+      });
+    }
   }
   return results;
 }
@@ -761,6 +808,15 @@ async function main() {
     discoveries.push(...amazon);
   }
 
+  // Every source coming back empty means discovery is broken (blocked,
+  // or the page markup changed), not that nothing was released. Fail the
+  // run so it shows up red in GitHub Actions instead of passing quietly.
+  if (discoveries.length === 0) {
+    console.error('\n✗ Every discovery source returned 0 candidates. Check the warnings above.');
+    process.exitCode = 1;
+    return;
+  }
+
   // Deduplicate by slug within discoveries
   const seenSlugs = new Set<string>();
   discoveries = discoveries.filter(d => {
@@ -945,7 +1001,11 @@ async function main() {
   console.log(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`);
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+// Run only when executed directly, so the parsers above can be imported
+// and checked against saved pages without touching the database.
+if (/discover-products\.ts$/.test(process.argv[1] ?? '')) {
+  main().catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });
+}
