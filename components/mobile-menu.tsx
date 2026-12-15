@@ -9,6 +9,7 @@ const links = [
   { href: '/gels', label: '/fuel' },
   { href: '/compare', label: '/compare' },
   { href: '/finder', label: '/finder' },
+  { href: '/deals', label: '/deals' },
   { href: '/prices', label: '/prices' },
   { href: '/changelog', label: '/changelog' },
 ];

@@ -9,6 +9,10 @@ permissions:
   contents: read
   actions: write  # lets the keepalive step re-enable this workflow
 
+concurrency:
+  group: amazon-scrape  # don't hit Amazon from two jobs at once
+  cancel-in-progress: false
+
 jobs:
   fetch-prices:
     runs-on: self-hosted

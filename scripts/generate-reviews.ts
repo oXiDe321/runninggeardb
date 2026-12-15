@@ -191,7 +191,7 @@ async function generateOneReview(
   const prompt = buildPrompt(product, table, alternatives || [], (quotes as CommunityQuote[]) || []);
 
   const response = await ai.chat.completions.create({
-    model: 'deepseek-chat',
+    model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
     max_tokens: 2500,
     temperature: 0.5,
     messages: [{ role: 'user', content: prompt }],
@@ -222,7 +222,7 @@ async function main() {
 
   console.log(`\n📝 RunningGearDB — Batch Review Generator`);
   console.log(`   Tables: ${tables.join(', ')}`);
-  console.log(`   Model: deepseek-chat`);
+  console.log(`   Model: ${process.env.DEEPSEEK_MODEL ?? 'deepseek-flash'}`);
   if (dryRun) console.log(`   DRY RUN — won't save to DB\n`);
   else console.log('');
 

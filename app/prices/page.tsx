@@ -3,6 +3,9 @@ import CategoryHeader from '@/components/category-header';
 import PriceTable from './price-table';
 import { getAllProductPrices } from '@/lib/price-data';
 
+// Refresh within 5 minutes of the daily price fetch (matches the homepage).
+export const revalidate = 300;
+
 export const metadata: Metadata = {
   title: 'Price Tracker — RunningGearDB',
   description: 'Track prices across all running gear. See discounts, 90-day lows, and price history.',
@@ -27,7 +30,7 @@ export default async function PricesPage() {
           { k: 'tracked', v: `${withPrices.length} products`, good: true },
           { k: 'avg discount', v: `${avgDiscount}% off MSRP` },
           { k: 'retailers', v: 'amazon · rei · running-warehouse' },
-          { k: 'updated', v: 'every 6 hours' },
+          { k: 'updated', v: 'daily' },
         ]}
       />
       <section className="mx-auto max-w-7xl px-8 py-8">

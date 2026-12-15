@@ -80,8 +80,13 @@ export default async function GelReviewPage({ params }: PageProps) {
 
   const enrichment = AMAZON_ENRICHMENT[r.slug];
   const rawAmazonUrl = r.amazon_url && r.amazon_url !== 'https://amazon.com' ? r.amazon_url : null;
-  const buyUrl =
-    r.retailer_prices[0]?.url
+  // When the daily price check finds the Amazon listing unavailable, send
+  // people to an Amazon search for the model instead of a dead listing.
+  const listingUnavailable =
+    r.retailer_prices.length > 0 && r.retailer_prices.every((p) => !p.in_stock);
+  const buyUrl = listingUnavailable
+    ? amazonSearchUrl(r.brand, r.product)
+    : r.retailer_prices[0]?.url
       ? affiliateUrl(r.retailer_prices[0].url)
       : r.affiliate_url
         ? affiliateUrl(r.affiliate_url)
@@ -217,7 +222,7 @@ export default async function GelReviewPage({ params }: PageProps) {
             target="_blank"
             className="block w-full rounded bg-carbon px-[22px] py-5 text-center font-mono text-[14px] font-semibold tracking-[0.04em] text-sand"
           >
-            View on Amazon →
+            {listingUnavailable ? 'Listing unavailable · search Amazon →' : 'View on Amazon →'}
           </a>
 
           {/* vs category avg */}

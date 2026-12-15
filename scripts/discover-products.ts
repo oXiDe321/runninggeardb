@@ -15,6 +15,7 @@ import { createClient } from '@supabase/supabase-js';
 import OpenAI from 'openai';
 import * as fs from 'fs';
 import * as path from 'path';
+import { findInStockListing } from './amazon-page';
 
 dotenv.config({ path: '.env.local' });
 
@@ -77,10 +78,16 @@ const REDDIT_QUERIES = [
 
 const SUBREDDITS = ['RunningShoeGeeks', 'trailrunning', 'running', 'ultrarunning'];
 
-const AMAZON_SHOE_SEARCHES = [
-  'running shoes 2026 new release',
-  'trail running shoes 2026',
+// New releases across all three categories. keywordClassify() sorts each
+// hit into shoes / vests / gels.
+const AMAZON_SEARCHES = [
+  'running shoes new release',
+  'trail running shoes new',
   'carbon plate running shoes',
+  'trail running vest hydration',
+  'running hydration vest new',
+  'energy gel running',
+  'running energy chews',
 ];
 
 // ── Types ──────────────────────────────────────────────────────────
@@ -309,7 +316,7 @@ async function discoverFromAmazon(): Promise<RawDiscovery[]> {
   const results: RawDiscovery[] = [];
   const seen = new Set<string>();
 
-  for (const query of AMAZON_SHOE_SEARCHES) {
+  for (const query of AMAZON_SEARCHES) {
     try {
       await sleep(DELAY * 2);
       const searchUrl = `https://${AMAZON_BASE}/s?k=${encodeURIComponent(query)}&tag=${AFFILIATE_TAG}`;
@@ -389,7 +396,7 @@ Reply in JSON only:
 
   try {
     const response = await ai.chat.completions.create({
-      model: 'deepseek-chat',
+      model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
       max_tokens: 300,
       temperature: 0.1,
       messages: [{ role: 'user', content: prompt }],
@@ -436,7 +443,7 @@ Reply in JSON only with these exact keys.`;
 
   try {
     const response = await ai.chat.completions.create({
-      model: 'deepseek-chat',
+      model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
       max_tokens: 500,
       temperature: 0.1,
       messages: [{ role: 'user', content: prompt }],
@@ -510,40 +517,12 @@ function meetsMinSpecs(specs: ExtractedSpecs, table: string): boolean {
 // ── Phase 5: Amazon Enrichment ────────────────────────────────────
 
 async function enrichWithAmazon(brand: string, model: string): Promise<{ asin: string; imageUrl: string; amazonUrl: string } | null> {
-  try {
-    const query = encodeURIComponent(`${brand} ${model}`);
-    const searchHtml = await fetchHtml(`https://${AMAZON_BASE}/s?k=${query}`);
-
-    const asinMatch = searchHtml.match(/\/dp\/(B0[A-Z0-9]{8})/);
-    if (!asinMatch) return null;
-
-    const asin = asinMatch[1];
-    const productHtml = await fetchHtml(`https://${AMAZON_BASE}/dp/${asin}`);
-    await sleep(1500);
-
-    const imageMatch = productHtml.match(/"hiRes":"([^"]+)"/);
-    if (imageMatch) {
-      const fullUrl = imageMatch[1].replace(/\\/g, '');
-      const imageId = fullUrl.split('/I/')[1]?.split('._')[0];
-      if (imageId) {
-        return {
-          asin,
-          imageUrl: `https://m.media-amazon.com/images/I/${imageId}._AC_SL1500_.jpg`,
-          amazonUrl: `https://${AMAZON_BASE}/dp/${asin}?tag=${AFFILIATE_TAG}`,
-        };
-      }
-    }
-
-    // Fallback: extract image from search results
-    const searchImage = searchHtml.match(/https:\/\/m\.media-amazon\.com\/images\/I\/[a-zA-Z0-9%._-]+\._AC_SL1500_\.jpg/);
-    return {
-      asin,
-      imageUrl: searchImage ? searchImage[0] : '',
-      amazonUrl: `https://${AMAZON_BASE}/dp/${asin}?tag=${AFFILIATE_TAG}`,
-    };
-  } catch {
-    return null;
-  }
+  // Only link a listing that is for this product and can be bought now. The
+  // first search hit is often sponsored, a different version, or a sold-out
+  // size, which is how dead links ended up on review pages.
+  const listing = await findInStockListing(brand, model, { delayMs: 1500 });
+  if (!listing) return null;
+  return { asin: listing.asin, imageUrl: listing.imageUrl ?? '', amazonUrl: listing.url };
 }
 
 // ── Phase 6: Insert + Generate Content ─────────────────────────────
@@ -734,7 +713,7 @@ Critical rules:
 - No affiliate CTAs`;
 
   const response = await ai.chat.completions.create({
-    model: 'deepseek-chat',
+    model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
     max_tokens: 2500,
     temperature: 0.5,
     messages: [{ role: 'user', content: prompt }],
@@ -871,9 +850,10 @@ async function main() {
       enriched.push({ v, specs, imageUrl: result.imageUrl, amazonUrl: result.amazonUrl });
       console.log(`✓ ${result.asin}`);
     } else {
-      // Still proceed — just without Amazon data
-      enriched.push({ v, specs, imageUrl: '', amazonUrl: `https://${AMAZON_BASE}/s?k=${encodeURIComponent(v.brand + ' ' + v.model)}&tag=${AFFILIATE_TAG}` });
-      console.log('⚠ no Amazon match');
+      // Still proceed without a link: review pages fall back to an Amazon
+      // search, and relink-amazon.ts picks it up once a listing is in stock.
+      enriched.push({ v, specs, imageUrl: '', amazonUrl: '' });
+      console.log('⚠ no in-stock Amazon listing');
     }
   }
   console.log(`   ${run.enriched} enriched\n`);
@@ -965,4 +945,7 @@ async function main() {
   console.log(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`);
 }
 
-main().catch(console.error);
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
