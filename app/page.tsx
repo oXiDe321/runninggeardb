@@ -4,6 +4,8 @@
 import Link from 'next/link';
 import { supabase } from '@/lib/supabase';
 import PriceDisplay from '@/components/price-display';
+import DealsCarousel from '@/components/deals-carousel';
+import { findDeals, getAllProductPrices, productPath } from '@/lib/price-data';
 
 export const revalidate = 300;
 
@@ -75,7 +77,9 @@ async function loadHome() {
 }
 
 export default async function HomePage() {
-  const d = await loadHome();
+  const [d, prices] = await Promise.all([loadHome(), getAllProductPrices()]);
+  const deals = findDeals(prices).slice(0, 12);
+  const kindName = { shoe: 'shoes', vest: 'vests', gel: 'fuel' } as const;
 
   const kindColor: Record<string, string> = {
     add: 'var(--color-moss)', update: 'var(--color-ochre)',
@@ -135,6 +139,37 @@ export default async function HomePage() {
           </div>
         </div>
       </section>
+
+      {/* ON SALE TODAY */}
+      {deals.length > 0 && (
+        <section className="border-b border-rule px-4 py-8 sm:px-6 sm:py-10 lg:px-8">
+          <div className="mx-auto max-w-7xl">
+            <div className="mb-5">
+              <div className="font-mono text-[10.5px] uppercase tracking-[0.16em] text-rust">
+                · on sale today · {deals.length} deals ·
+              </div>
+              <h2 className="m-0 mt-2 font-display text-[28px] font-semibold tracking-[-0.03em] sm:text-[36px]">
+                Price drops, checked this morning.
+              </h2>
+              <Link href="/deals" className="mt-1 inline-block font-mono text-[11.5px] text-rust">all deals →</Link>
+            </div>
+            <DealsCarousel
+              deals={deals.map((x) => ({
+                key: `${x.product.kind}:${x.product.id}`,
+                href: productPath(x.product.kind, x.product.slug),
+                brand: x.product.brand,
+                model: x.product.model,
+                kind: kindName[x.product.kind],
+                image: x.product.image_url,
+                price: x.product.current_price!,
+                was: x.was,
+                pctOff: x.pct_off,
+                low90d: x.low_90d,
+              }))}
+            />
+          </div>
+        </section>
+      )}
 
       {/* TOP-12 TABLE */}
       <section className="border-b border-rule px-4 py-8 sm:px-6 sm:py-12 lg:px-8">
