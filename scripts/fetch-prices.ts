@@ -4,7 +4,9 @@
 // price_history (for the 90-day sparkline).
 //
 // Run: npx tsx scripts/fetch-prices.ts
-// Cron: vercel crons (configured in vercel.json)
+// Cron: .github/workflows/fetch-prices.yml (self-hosted runner, so Amazon AU
+// sees a residential IP). Exits non-zero when most scrapes fail, so a broken
+// run shows up as a failed workflow instead of a silent "success".
 
 import dotenv from 'dotenv';
 import { createClient } from '@supabase/supabase-js';
@@ -19,6 +21,16 @@ const supabase = createClient(
 const DELAY_MS = 2000; // polite delay between Amazon requests
 const TIMEOUT_MS = 12000;
 
+// A price read from the buy box may move this much (as a fraction of the old
+// price) before we treat it as a misread. Sales of 50%+ are rare; bigger
+// jumps are almost always the wrong number on the page.
+const MAX_CHANGE_BUYBOX = 0.6;
+// A price from the fallback (first price anywhere on the page) is much less
+// reliable, so only small moves are accepted from it.
+const MAX_CHANGE_FALLBACK = 0.25;
+// Fail the run when more than this share of products couldn't be priced.
+const MAX_FAILURE_RATE = 0.5;
+
 // ── Amazon AU price scraper ──────────────────────────────────────
 
 function cleanPrice(raw: string): number | null {
@@ -26,15 +38,62 @@ function cleanPrice(raw: string): number | null {
   return n > 0 ? n : null;
 }
 
+type ScrapeResult =
+  | { status: 'ok'; price_aud: number; in_stock: boolean; source: 'buybox' | 'fallback' }
+  | { status: 'blocked' }
+  | { status: 'no-price' }
+  | { status: 'error'; reason: string };
+
+// Containers Amazon uses for the price the customer actually pays, most
+// specific first. The first a-offscreen span after one of these is the
+// buy-box price, not a Subscribe & Save, list ("RRP") or installment amount.
+const BUYBOX_MARKERS = [
+  'priceToPay',
+  'apexPriceToPay',
+  'id="corePriceDisplay_desktop_feature_div"',
+  'id="corePrice_desktop"',
+  'id="corePrice_feature_div"',
+];
+
+const OFFSCREEN_PRICE = /<span class="a-offscreen"[^>]*>\s*(?:A?\$)?\s*([\d,.]+)\s*<\/span>/i;
+const OFFSCREEN_PRICE_ALL = new RegExp(OFFSCREEN_PRICE.source, 'gi');
+
+function isPlausible(p: number | null): p is number {
+  return p !== null && p >= 10 && p <= 5000;
+}
+
+/** Returns the price from the buy box, or null if no buy box price is found. */
+export function extractBuyBoxPrice(html: string): number | null {
+  for (const marker of BUYBOX_MARKERS) {
+    const at = html.indexOf(marker);
+    if (at === -1) continue;
+    // Only look a short way past the marker so we don't drift into
+    // another section of the page.
+    const m = OFFSCREEN_PRICE.exec(html.slice(at, at + 4000));
+    const p = m ? cleanPrice(m[1]) : null;
+    if (isPlausible(p)) return p;
+  }
+  return null;
+}
+
+/** First plausible a-offscreen price anywhere on the page. */
+export function extractFallbackPrice(html: string): number | null {
+  for (const m of html.matchAll(OFFSCREEN_PRICE_ALL)) {
+    const p = cleanPrice(m[1]);
+    if (isPlausible(p)) return p;
+  }
+  return null;
+}
+
+export function isBlockedPage(html: string): boolean {
+  return /captcha|Type the characters you see|api-services-support@amazon\.com|To discuss automated access/i.test(html);
+}
+
 /**
- * Extract the main product price from an Amazon AU product page.
- * All prices are in AUD. We want the "buy box" price — not Subscribe & Save,
- * not installment amounts.
+ * Fetch an Amazon AU product page and extract its buy-box price (AUD).
  */
-async function scrapeAmazonPrice(url: string): Promise<{
-  price_aud: number;
-  in_stock: boolean;
-} | null> {
+async function scrapeAmazonPrice(url: string): Promise<ScrapeResult> {
+  let html: string;
   try {
     const res = await fetch(url, {
       headers: {
@@ -44,40 +103,26 @@ async function scrapeAmazonPrice(url: string): Promise<{
       },
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
-
-    if (!res.ok) return null;
-    const html = await res.text();
-
-    // Strategy: find all a-offscreen price spans in order.
-    // The main product price is typically the first one.
-    // Skip obviously-wrong amounts (< $10 is likely a different currency or
-    // shipping, > $5000 is an error).
-    const priceRegex = /<span class="a-offscreen"[^>]*>\$?([\d,.]+)<\/span>/gi;
-    const candidates: number[] = [];
-
-    let m;
-    while ((m = priceRegex.exec(html)) !== null) {
-      const p = cleanPrice(m[1]);
-      if (p !== null && p >= 10 && p <= 5000) {
-        candidates.push(p);
-      }
-    }
-
-    if (candidates.length === 0) return null;
-
-    // The main product price appears first in the DOM
-    const price = candidates[0];
-
-    const outOfStock = /currently unavailable|out of stock|temporarily out/i.test(html);
-    const inStock = /In Stock|Add to Cart|Buy Now/i.test(html);
-
-    return {
-      price_aud: price,
-      in_stock: inStock || (!outOfStock && candidates.length > 0),
-    };
-  } catch {
-    return null;
+    if (res.status === 503 || res.status === 429) return { status: 'blocked' };
+    if (!res.ok) return { status: 'error', reason: `HTTP ${res.status}` };
+    html = await res.text();
+  } catch (e) {
+    return { status: 'error', reason: e instanceof Error ? e.message : String(e) };
   }
+
+  const buybox = extractBuyBoxPrice(html);
+  const price = buybox ?? extractFallbackPrice(html);
+  if (price === null) return { status: isBlockedPage(html) ? 'blocked' : 'no-price' };
+
+  const outOfStock = /currently unavailable|out of stock|temporarily out/i.test(html);
+  const inStock = /In Stock|Add to Cart|Buy Now/i.test(html);
+
+  return {
+    status: 'ok',
+    price_aud: price,
+    in_stock: inStock || !outOfStock,
+    source: buybox !== null ? 'buybox' : 'fallback',
+  };
 }
 
 // ── Main ──────────────────────────────────────────────────────────
@@ -100,14 +145,18 @@ async function main() {
   for (const r of shoesRes.data ?? []) nameMap.set(`shoes:${r.id}`, `${r.brand} ${r.model}`);
   for (const r of vestsRes.data ?? []) nameMap.set(`vests:${r.id}`, `${r.brand} ${r.model}`);
   for (const r of gelsRes.data ?? []) nameMap.set(`gels:${r.id}`, `${r.brand} ${r.product}`);
+  const nameOf = (table: string, id: string) => nameMap.get(`${table}:${id}`) ?? 'unknown';
 
   // Get all products with Amazon URLs
-  const { data: products } = await supabase
+  const { data: products, error: productsErr } = await supabase
     .from('retailer_prices')
     .select('id, product_table, product_id, retailer, url, price_usd')
     .eq('retailer', 'amazon')
     .order('product_table');
 
+  if (productsErr) {
+    throw new Error(`could not load retailer_prices: ${productsErr.message}`);
+  }
   if (!products || products.length === 0) {
     console.log('[prices] no products with Amazon URLs found.');
     return;
@@ -119,25 +168,48 @@ async function main() {
   let updated = 0;
   let unchanged = 0;
   let failed = 0;
+  let blocked = 0;
+  let suspect = 0;
   let priceChanges = 0;
 
   for (let i = 0; i < products.length; i++) {
     const row = products[i];
     const pct = Math.round((i / products.length) * 100);
+    const name = nameOf(row.product_table, row.product_id);
 
     if (i > 0 && i % 20 === 0) {
-      console.log(`   ... ${i}/${products.length} (${pct}%) updated=${updated} failed=${failed}`);
+      console.log(`   ... ${i}/${products.length} (${pct}%) updated=${updated} failed=${failed} blocked=${blocked} suspect=${suspect}`);
     }
 
     const result = await scrapeAmazonPrice(row.url);
     await sleep(DELAY_MS);
 
-    if (!result) {
+    if (result.status === 'blocked') {
+      blocked++;
+      continue;
+    }
+    if (result.status !== 'ok') {
       failed++;
+      console.warn(`   ! ${name}: ${result.status === 'error' ? result.reason : 'no price on page'}`);
       continue;
     }
 
     const oldPrice = Number(row.price_usd);
+
+    // Reject implausible jumps: they are almost always a misread (a bundle,
+    // a different size, a list price) rather than a real price change.
+    if (oldPrice > 0) {
+      const change = Math.abs(result.price_aud - oldPrice) / oldPrice;
+      const limit = result.source === 'buybox' ? MAX_CHANGE_BUYBOX : MAX_CHANGE_FALLBACK;
+      if (change > limit) {
+        suspect++;
+        console.warn(
+          `   ? ${name}: ignoring A$${oldPrice.toFixed(0)} → A$${result.price_aud.toFixed(0)} ` +
+          `(${Math.round(change * 100)}% via ${result.source}, limit ${Math.round(limit * 100)}%)`
+        );
+        continue;
+      }
+    }
 
     // Update retailer_prices live row
     const { error: updateErr } = await supabase
@@ -152,11 +224,12 @@ async function main() {
 
     if (updateErr) {
       failed++;
+      console.warn(`   ! ${name}: update failed: ${updateErr.message}`);
       continue;
     }
 
     // Insert price history point
-    await supabase
+    const { error: historyErr } = await supabase
       .from('price_history')
       .upsert(
         {
@@ -168,17 +241,19 @@ async function main() {
         },
         { onConflict: 'product_table,product_id,retailer,observed_on' }
       );
+    if (historyErr) console.warn(`   ! ${name}: price_history upsert failed: ${historyErr.message}`);
 
     // Log significant price changes to changelog
     if (oldPrice > 0 && Math.abs(result.price_aud - oldPrice) > 1) {
       priceChanges++;
-      await supabase.from('changelog').insert({
+      const { error: logErr } = await supabase.from('changelog').insert({
         kind: 'price',
         product_table: row.product_table,
         product_id: row.product_id,
-        summary: `${nameMap.get(`${row.product_table}:${row.product_id}`) ?? 'unknown'}: amazon A$${oldPrice.toFixed(0)} → A$${result.price_aud.toFixed(0)}`,
+        summary: `${name}: amazon A$${oldPrice.toFixed(0)} → A$${result.price_aud.toFixed(0)}`,
         actor: 'cron/fetch-prices',
       });
+      if (logErr) console.warn(`   ! ${name}: changelog insert failed: ${logErr.message}`);
     }
 
     if (oldPrice > 0 && Math.abs(result.price_aud - oldPrice) < 1) {
@@ -193,10 +268,24 @@ async function main() {
   console.log(`  updated: ${updated}`);
   console.log(`  unchanged: ${unchanged}`);
   console.log(`  failed: ${failed}`);
+  console.log(`  blocked by Amazon: ${blocked}`);
+  console.log(`  suspect (ignored): ${suspect}`);
   console.log(`  price changes logged: ${priceChanges}`);
+
+  const notPriced = failed + blocked + suspect;
+  if (notPriced / products.length > MAX_FAILURE_RATE) {
+    throw new Error(
+      `${notPriced}/${products.length} products not priced ` +
+      `(${blocked} blocked, ${failed} failed, ${suspect} suspect)` +
+      (blocked > failed ? ' — Amazon is likely blocking the runner IP' : '')
+    );
+  }
 }
 
-main().catch((e) => {
-  console.error('[prices] fatal:', e);
-  process.exit(1);
-});
+// Only run when executed directly, so the extractors can be imported in checks.
+if (process.argv[1]?.endsWith('fetch-prices.ts')) {
+  main().catch((e) => {
+    console.error('[prices] fatal:', e);
+    process.exit(1);
+  });
+}
