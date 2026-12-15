@@ -1,6 +1,6 @@
 // scripts/fetch-prices.ts
-// Daily cron — fetches live Amazon AU prices for every product with an amazon_url.
-// Updates retailer_prices (for the "best price" widget) and inserts into
+// Daily cron — fetches live Amazon AU prices for every published product with an amazon_url.
+// Updates or creates its retailer_prices row (for the "best price" widget) and inserts into
 // price_history (for the 90-day sparkline).
 //
 // Run: npx tsx scripts/fetch-prices.ts
@@ -146,41 +146,87 @@ function sleep(ms: number) {
   return new Promise(r => setTimeout(r, ms));
 }
 
+type ProductTable = 'shoes' | 'vests' | 'gels';
+
+interface Product {
+  table: ProductTable;
+  id: string;
+  name: string;
+  amazonUrl: string;
+  msrp: number | null; // product's listed price, used as a baseline for new rows
+}
+
+interface PriceRow {
+  id: string;
+  product_table: string;
+  product_id: string;
+  price_usd: number | null;
+  in_stock: boolean | null;
+}
+
+/** Published products that have an Amazon AU link. */
+async function loadProducts(): Promise<Product[]> {
+  const [shoesRes, vestsRes, gelsRes] = await Promise.all([
+    supabase.from('shoes').select('id, brand, model, amazon_url, price_usd').eq('published', true).not('amazon_url', 'is', null),
+    supabase.from('vests').select('id, brand, model, amazon_url, price_usd').eq('published', true).not('amazon_url', 'is', null),
+    supabase.from('gels').select('id, brand, product, amazon_url').eq('published', true).not('amazon_url', 'is', null),
+  ]);
+  for (const [t, r] of [['shoes', shoesRes], ['vests', vestsRes], ['gels', gelsRes]] as const) {
+    if (r.error) throw new Error(`could not load ${t}: ${r.error.message}`);
+  }
+
+  const products: Product[] = [];
+  for (const r of shoesRes.data ?? []) {
+    products.push({ table: 'shoes', id: r.id, name: `${r.brand} ${r.model}`, amazonUrl: r.amazon_url, msrp: Number(r.price_usd) || null });
+  }
+  for (const r of vestsRes.data ?? []) {
+    products.push({ table: 'vests', id: r.id, name: `${r.brand} ${r.model}`, amazonUrl: r.amazon_url, msrp: Number(r.price_usd) || null });
+  }
+  for (const r of gelsRes.data ?? []) {
+    // Gels store a per-serving price, which can't be compared with a pack price.
+    products.push({ table: 'gels', id: r.id, name: `${r.brand} ${r.product}`, amazonUrl: r.amazon_url, msrp: null });
+  }
+  return products;
+}
+
 async function main() {
   const start = Date.now();
   console.log('[prices] fetching Amazon AU prices...\n');
 
-  // Build a name map for changelog summaries
-  const [shoesRes, vestsRes, gelsRes] = await Promise.all([
-    supabase.from('shoes').select('id, brand, model'),
-    supabase.from('vests').select('id, brand, model'),
-    supabase.from('gels').select('id, brand, product'),
-  ]);
-  const nameMap = new Map<string, string>();
-  for (const r of shoesRes.data ?? []) nameMap.set(`shoes:${r.id}`, `${r.brand} ${r.model}`);
-  for (const r of vestsRes.data ?? []) nameMap.set(`vests:${r.id}`, `${r.brand} ${r.model}`);
-  for (const r of gelsRes.data ?? []) nameMap.set(`gels:${r.id}`, `${r.brand} ${r.product}`);
-  const nameOf = (table: string, id: string) => nameMap.get(`${table}:${id}`) ?? 'unknown';
-
-  // Get all products with Amazon URLs
-  const { data: products, error: productsErr } = await supabase
-    .from('retailer_prices')
-    .select('id, product_table, product_id, retailer, url, price_usd, in_stock')
-    .eq('retailer', 'amazon')
-    .order('product_table');
-
-  if (productsErr) {
-    throw new Error(`could not load retailer_prices: ${productsErr.message}`);
-  }
-  if (!products || products.length === 0) {
-    console.log('[prices] no products with Amazon URLs found.');
+  // Drive the run from the product tables, not from retailer_prices: rows in
+  // retailer_prices can point at product ids that no longer exist (e.g. after
+  // a reseed), and then the prices never show up on the site.
+  const products = await loadProducts();
+  if (products.length === 0) {
+    console.log('[prices] no published products with Amazon URLs found.');
     return;
   }
 
-  console.log(`[prices] ${products.length} products to check\n`);
+  const { data: priceRows, error: priceRowsErr } = await supabase
+    .from('retailer_prices')
+    .select('id, product_table, product_id, price_usd, in_stock')
+    .eq('retailer', 'amazon');
+  if (priceRowsErr) {
+    throw new Error(`could not load retailer_prices: ${priceRowsErr.message}`);
+  }
+
+  const productKeys = new Set(products.map((p) => `${p.table}:${p.id}`));
+  const rowByProduct = new Map<string, PriceRow>();
+  let orphans = 0;
+  for (const r of (priceRows ?? []) as PriceRow[]) {
+    const key = `${r.product_table}:${r.product_id}`;
+    if (!productKeys.has(key)) orphans++;
+    else if (!rowByProduct.has(key)) rowByProduct.set(key, r);
+  }
+
+  console.log(
+    `[prices] ${products.length} products to check ` +
+    `(${rowByProduct.size} already tracked, ${orphans} old amazon rows match no current product)\n`
+  );
 
   const today = new Date().toISOString().slice(0, 10);
   let updated = 0;
+  let added = 0;
   let unchanged = 0;
   let failed = 0;
   let blocked = 0;
@@ -189,15 +235,16 @@ async function main() {
   let priceChanges = 0;
 
   for (let i = 0; i < products.length; i++) {
-    const row = products[i];
-    const pct = Math.round((i / products.length) * 100);
-    const name = nameOf(row.product_table, row.product_id);
+    const product = products[i];
+    const name = product.name;
+    const existing = rowByProduct.get(`${product.table}:${product.id}`);
 
     if (i > 0 && i % 20 === 0) {
-      console.log(`   ... ${i}/${products.length} (${pct}%) updated=${updated} failed=${failed} blocked=${blocked} suspect=${suspect}`);
+      const pct = Math.round((i / products.length) * 100);
+      console.log(`   ... ${i}/${products.length} (${pct}%) updated=${updated} added=${added} failed=${failed} blocked=${blocked} suspect=${suspect}`);
     }
 
-    const result = await scrapeAmazonPrice(row.url);
+    const result = await scrapeAmazonPrice(product.amazonUrl);
     await sleep(DELAY_MS);
 
     if (result.status === 'blocked') {
@@ -206,21 +253,30 @@ async function main() {
     }
     if (result.status === 'unavailable') {
       // Keep the last known price, but stop advertising it as buyable.
+      // A product we have never priced still gets an out-of-stock row (at its
+      // listed price), so review pages stop linking to the dead listing.
       unavailable++;
-      const { error: stockErr } = await supabase
-        .from('retailer_prices')
-        .update({ in_stock: false, stock_label: 'unavailable', checked_at: new Date().toISOString() })
-        .eq('id', row.id);
+      const stock = { in_stock: false, stock_label: 'unavailable', checked_at: new Date().toISOString() };
+      const { error: stockErr } = existing
+        ? await supabase.from('retailer_prices').update(stock).eq('id', existing.id)
+        : await supabase.from('retailer_prices').insert({
+            product_table: product.table,
+            product_id: product.id,
+            retailer: 'amazon',
+            url: product.amazonUrl,
+            price_usd: product.msrp ?? 0,
+            ...stock,
+          });
       if (stockErr) {
         failed++;
         console.warn(`   ! ${name}: stock update failed: ${stockErr.message}`);
         continue;
       }
-      if (row.in_stock) {
+      if (existing?.in_stock) {
         const { error: logErr } = await supabase.from('changelog').insert({
           kind: 'price',
-          product_table: row.product_table,
-          product_id: row.product_id,
+          product_table: product.table,
+          product_id: product.id,
           summary: `${name}: amazon now unavailable`,
           actor: 'cron/fetch-prices',
         });
@@ -234,37 +290,46 @@ async function main() {
       continue;
     }
 
-    const oldPrice = Number(row.price_usd);
+    const oldPrice = existing ? Number(existing.price_usd) : 0;
+    // Compare with the last price we stored, or for a product we have never
+    // priced, with its listed price.
+    const baseline = oldPrice > 0 ? oldPrice : (product.msrp ?? 0);
 
     // Reject implausible jumps: they are almost always a misread (a bundle,
     // a different size, a list price) rather than a real price change.
-    if (oldPrice > 0) {
-      const change = Math.abs(result.price_aud - oldPrice) / oldPrice;
-      const limit = result.source === 'buybox' ? MAX_CHANGE_BUYBOX : MAX_CHANGE_FALLBACK;
-      if (change > limit) {
-        suspect++;
-        console.warn(
-          `   ? ${name}: ignoring A$${oldPrice.toFixed(0)} → A$${result.price_aud.toFixed(0)} ` +
-          `(${Math.round(change * 100)}% via ${result.source}, limit ${Math.round(limit * 100)}%)`
-        );
-        continue;
-      }
+    // A product with no baseline at all only takes a buy-box price.
+    const limit = result.source === 'buybox' ? MAX_CHANGE_BUYBOX : MAX_CHANGE_FALLBACK;
+    const change = baseline > 0 ? Math.abs(result.price_aud - baseline) / baseline : null;
+    if ((change !== null && change > limit) || (change === null && result.source !== 'buybox')) {
+      suspect++;
+      console.warn(
+        change === null
+          ? `   ? ${name}: ignoring A$${result.price_aud.toFixed(0)} (via ${result.source}, nothing to compare with)`
+          : `   ? ${name}: ignoring A$${baseline.toFixed(0)} → A$${result.price_aud.toFixed(0)} ` +
+            `(${Math.round(change * 100)}% via ${result.source}, limit ${Math.round(limit * 100)}%)`
+      );
+      continue;
     }
 
-    // Update retailer_prices live row
-    const { error: updateErr } = await supabase
-      .from('retailer_prices')
-      .update({
-        price_usd: result.price_aud,
-        in_stock: result.in_stock,
-        stock_label: result.in_stock ? 'in stock' : 'out',
-        checked_at: new Date().toISOString(),
-      })
-      .eq('id', row.id);
+    const live = {
+      price_usd: result.price_aud,
+      in_stock: result.in_stock,
+      stock_label: result.in_stock ? 'in stock' : 'out',
+      checked_at: new Date().toISOString(),
+    };
+    const { error: writeErr } = existing
+      ? await supabase.from('retailer_prices').update(live).eq('id', existing.id)
+      : await supabase.from('retailer_prices').insert({
+          product_table: product.table,
+          product_id: product.id,
+          retailer: 'amazon',
+          url: product.amazonUrl,
+          ...live,
+        });
 
-    if (updateErr) {
+    if (writeErr) {
       failed++;
-      console.warn(`   ! ${name}: update failed: ${updateErr.message}`);
+      console.warn(`   ! ${name}: ${existing ? 'update' : 'insert'} failed: ${writeErr.message}`);
       continue;
     }
 
@@ -273,8 +338,8 @@ async function main() {
       .from('price_history')
       .upsert(
         {
-          product_table: row.product_table,
-          product_id: row.product_id,
+          product_table: product.table,
+          product_id: product.id,
           retailer: 'amazon',
           price_usd: result.price_aud,
           observed_on: today,
@@ -283,13 +348,18 @@ async function main() {
       );
     if (historyErr) console.warn(`   ! ${name}: price_history upsert failed: ${historyErr.message}`);
 
+    if (!existing) {
+      added++;
+      continue;
+    }
+
     // Log significant price changes to changelog
     if (oldPrice > 0 && Math.abs(result.price_aud - oldPrice) > 1) {
       priceChanges++;
       const { error: logErr } = await supabase.from('changelog').insert({
         kind: 'price',
-        product_table: row.product_table,
-        product_id: row.product_id,
+        product_table: product.table,
+        product_id: product.id,
         summary: `${name}: amazon A$${oldPrice.toFixed(0)} → A$${result.price_aud.toFixed(0)}`,
         actor: 'cron/fetch-prices',
       });
@@ -306,12 +376,14 @@ async function main() {
   const elapsed = ((Date.now() - start) / 1000).toFixed(0);
   console.log(`\n[prices] done in ${elapsed}s`);
   console.log(`  updated: ${updated}`);
+  console.log(`  newly tracked: ${added}`);
   console.log(`  unchanged: ${unchanged}`);
   console.log(`  failed: ${failed}`);
   console.log(`  unavailable on Amazon: ${unavailable}`);
   console.log(`  blocked by Amazon: ${blocked}`);
   console.log(`  suspect (ignored): ${suspect}`);
   console.log(`  price changes logged: ${priceChanges}`);
+  console.log(`  old amazon rows matching no product (left untouched): ${orphans}`);
 
   const notPriced = failed + blocked + suspect;
   if (notPriced / products.length > MAX_FAILURE_RATE) {
