@@ -204,6 +204,12 @@ export function titleMatches(title: string, brand: string, model: string): boole
   const versions = t.filter((x) => /^v\d+$|\dv\d+$/.test(x));
   if (versions.some((v) => !modelTokens.includes(v))) return false;
 
+  // Bundles and sets (e.g. "ADV Skin 5 Set" with flasks) cost far more
+  // than the product itself.
+  if (/\b(set|bundle|combo|kit)\b/i.test(title) && !/\b(set|bundle|combo|kit|pack)\b/i.test(model)) {
+    return false;
+  }
+
   if (/hiking shoe|walking shoe|socks|insole|laces|replacement|case for/i.test(title) && !/hik|walk|sock|insole|lace/i.test(model)) {
     return false;
   }
@@ -226,9 +232,9 @@ export type Listing = {
 export async function findInStockListing(
   brand: string,
   model: string,
-  opts: { maxTries?: number; delayMs?: number; skipAsins?: string[] } = {},
+  opts: { maxTries?: number; delayMs?: number; skipAsins?: string[]; maxPrice?: number } = {},
 ): Promise<Listing | null> {
-  const { maxTries = 5, delayMs = 2000, skipAsins = [] } = opts;
+  const { maxTries = 5, delayMs = 2000, skipAsins = [], maxPrice } = opts;
   const search = await fetchAmazonPage(
     `https://${AMAZON_BASE}/s?k=${encodeURIComponent(`${brand} ${model}`)}`,
   );
@@ -251,6 +257,8 @@ export async function findInStockListing(
     if (!title || !titleMatches(title, brand, model)) continue;
     const listing = readListing(page.html);
     if (listing.status !== 'ok' || listing.source !== 'buybox') continue;
+    // Far above RRP usually means a bundle or the wrong product.
+    if (maxPrice && listing.price_aud > maxPrice) continue;
     const found: Listing = {
       asin,
       url: productUrl(asin),

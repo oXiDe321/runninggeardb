@@ -15,8 +15,10 @@ export default async function PricesPage() {
   const allPrices = await getAllProductPrices();
 
   const withPrices = allPrices.filter((p) => p.current_price != null);
-  const avgDiscount = withPrices.length > 0
-    ? Math.round(withPrices.reduce((s, p) => s + (p.discount_pct ?? 0), 0) / withPrices.length)
+  // Average saving across products that are actually below RRP.
+  const onSale = withPrices.filter((p) => (p.discount_pct ?? 0) > 0);
+  const avgDiscount = onSale.length > 0
+    ? Math.round(onSale.reduce((s, p) => s + (p.discount_pct ?? 0), 0) / onSale.length)
     : 0;
 
   return (
@@ -28,7 +30,7 @@ export default async function PricesPage() {
         description="Current prices, discounts, and 90-day trends across all tracked retailers."
         metadata={[
           { k: 'tracked', v: `${withPrices.length} products`, good: true },
-          { k: 'avg discount', v: `${avgDiscount}% off MSRP` },
+          { k: 'on sale', v: onSale.length > 0 ? `${onSale.length} · avg ${avgDiscount}% off RRP` : 'none today' },
           { k: 'retailers', v: 'amazon · rei · running-warehouse' },
           { k: 'updated', v: 'daily' },
         ]}
