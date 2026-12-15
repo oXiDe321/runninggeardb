@@ -417,8 +417,25 @@ const KEY_BRAND_ALIASES: Array<[RegExp, string]> = [
   [/\bthe north face\b/g, 'tnf'],
   [/\btopo athletic\b/g, 'topo'],
 ];
+// The brand name and slug prefix the site already uses for brands that go by
+// several names, so new products sit next to the existing ones.
+const CANONICAL_BRANDS: Array<[RegExp, string, string]> = [
+  [/^(science in sport|sis)\b/i, 'SiS', 'sis'],
+  [/^gu( energy)?( labs)?$/i, 'GU Energy', 'gu'],
+  [/^precision (fuel|hydration)\b/i, 'Precision Fuel', 'precision-fuel'],
+  [/^clif( bar)?\b/i, 'Clif', 'clif'],
+  [/^skratch( labs)?$/i, 'Skratch Labs', 'skratch'],
+  [/^topo( athletic)?$/i, 'Topo Athletic', 'topo'],
+];
+
+function canonicalBrand(raw: string): { display: string; slug: string } {
+  const b = raw.replace(/\s*\([^)]*\)\s*/g, ' ').replace(/&/g, 'and').replace(/\s+/g, ' ').trim();
+  for (const [re, display, slug] of CANONICAL_BRANDS) if (re.test(b)) return { display, slug };
+  return { display: raw.replace(/\s*\([^)]*\)\s*/g, ' ').trim(), slug: b };
+}
+
 // Words that don't tell two products apart ("GU Energy Original Gel" = "GU Original Gel").
-const FILLER_TOKENS = new Set(['energy', 'labs', 'nutrition', 'original', 'running', 'shoe', 'shoes', 'mens', 'men', 'womens', 'the', 'and', 'co', 'company']);
+const FILLER_TOKENS = new Set(['energy', 'labs', 'nutrition', 'original', 'gel', 'gels', 'dual', 'source', 'endurance', 'running', 'shoe', 'shoes', 'mens', 'men', 'womens', 'the', 'and', 'co', 'company']);
 
 /** Brand-alias-aware, order-independent key for a product name or slug. */
 export function productKey(name: string): string {
@@ -500,11 +517,13 @@ Reply in JSON only:
     const parsed = JSON.parse(jsonMatch[0]);
     if (!parsed.is_real || parsed.confidence < 0.5) return null;
 
+    const brand = canonicalBrand(parsed.brand || r.brand);
+    const model = String(parsed.model || r.model).replace(/^\s*\(sis\)\s*/i, '');
     return {
-      brand: parsed.brand || r.brand,
-      model: parsed.model || r.model,
+      brand: brand.display,
+      model,
       table: parsed.type === 'shoe' ? 'shoes' : parsed.type === 'vest' ? 'vests' : 'gels',
-      slug: slugify(parsed.brand || r.brand, parsed.model || r.model),
+      slug: slugify(brand.slug, model),
       is_real: true,
       confidence: parsed.confidence || 0.7,
       reasoning: parsed.reasoning || '',
@@ -519,9 +538,9 @@ Reply in JSON only:
 
 async function extractSpecs(v: ValidatedProduct): Promise<ExtractedSpecs | null> {
   const fieldSets: Record<string, string> = {
-    shoes: `discipline (trail/road/hyrox/track/road-to-trail/parkrun), drop_mm, weight_g, stack_heel_mm, stack_forefoot_mm, carbon_plate (true/false), price_usd, terrain (short), tagline (under 30 chars), our_rating (1-10 based on community & reviewer consensus)`,
-    vests: `capacity_l, weight_g, price_usd, utmb_compliant (true/false), soft_flask_included (true/false), front_pockets, back_pockets, tagline (under 30 chars), our_rating (1-10 based on community & reviewer consensus)`,
-    gels: `carbs_per_serving_g, sodium_mg, caffeine_mg, calories, price_per_serving, format (gel/chew/drink/bar/waffle/solid), real_food (true/false), tagline (under 30 chars), our_rating (1-10 based on community & reviewer consensus)`,
+    shoes: `discipline (trail/road/hyrox/track/road-to-trail/parkrun), drop_mm, weight_g, stack_heel_mm, stack_forefoot_mm, carbon_plate (true/false), price_usd, terrain (short), tagline (under 30 chars), our_rating (1.0-10.0 with one decimal, from community & reviewer consensus: 7.0 is an average product, 9+ only for category leaders; don't default to a round number)`,
+    vests: `capacity_l, weight_g, price_usd, utmb_compliant (true/false), soft_flask_included (true/false), front_pockets, back_pockets, tagline (under 30 chars), our_rating (1.0-10.0 with one decimal, from community & reviewer consensus: 7.0 is an average product, 9+ only for category leaders; don't default to a round number)`,
+    gels: `carbs_per_serving_g, sodium_mg, caffeine_mg, calories, price_per_serving, format (gel/chew/drink/bar/waffle/solid), real_food (true/false), tagline (under 30 chars), our_rating (1.0-10.0 with one decimal, from community & reviewer consensus: 7.0 is an average product, 9+ only for category leaders; don't default to a round number)`,
   };
 
   const prompt = `You are extracting structured specifications from your training data. For ${v.brand} ${v.model} (${v.table}), extract these fields using your knowledge of product specs, reviews, and manufacturer data.

@@ -69,6 +69,17 @@ jobs:
           REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
           REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
 
+      # Products the script wasn't sure about (no rating, thin specs) are
+      # written here instead of being published. Keep them for 30 days.
+      - name: Save products held for review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pending-review
+          path: data/pending-review.json
+          if-no-files-found: ignore
+          retention-days: 30
+
       - name: Replace dead Amazon links
         if: always()
         run: |
