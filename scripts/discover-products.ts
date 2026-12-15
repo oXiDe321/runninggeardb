@@ -80,15 +80,23 @@ const SUBREDDITS = ['RunningShoeGeeks', 'trailrunning', 'running', 'ultrarunning
 
 // New releases across all three categories. keywordClassify() sorts each
 // hit into shoes / vests / gels.
+// Brand-led searches surface performance models; generic "running shoes"
+// searches mostly return budget, kids' and lifestyle shoes. A different
+// slice runs each day (see todaysSearches) to keep Amazon requests low.
 const AMAZON_SEARCHES = [
-  'running shoes new release',
-  'trail running shoes new',
-  'carbon plate running shoes',
-  'trail running vest hydration',
-  'running hydration vest new',
-  'energy gel running',
-  'running energy chews',
+  'HOKA running shoes', 'Nike running shoes men', 'ASICS running shoes',
+  'Brooks running shoes', 'Saucony running shoes', 'New Balance FuelCell',
+  'On running shoes', 'Adidas Adizero', 'Salomon trail running shoes',
+  'Mizuno running shoes', 'Altra running shoes', 'Puma Nitro running shoes',
+  'carbon plate racing shoes', 'trail running shoes',
+  'trail running vest', 'running hydration vest',
+  'energy gel running', 'running energy chews', 'electrolyte drink mix running',
 ];
+
+function todaysSearches(n = 7): string[] {
+  const day = Math.floor(Date.now() / 86_400_000);
+  return Array.from({ length: n }, (_, i) => AMAZON_SEARCHES[(day * n + i) % AMAZON_SEARCHES.length]);
+}
 
 // ── Types ──────────────────────────────────────────────────────────
 
@@ -361,7 +369,7 @@ export async function discoverFromAmazon(): Promise<RawDiscovery[]> {
   const results: RawDiscovery[] = [];
   const seen = new Set<string>();
 
-  for (const query of AMAZON_SEARCHES) {
+  for (const query of todaysSearches()) {
     await sleep(DELAY);
     const page = await fetchAmazonPage(`https://${AMAZON_BASE}/s?k=${encodeURIComponent(query)}`);
     if (page.status !== 'ok') {
@@ -432,19 +440,23 @@ async function validateProduct(r: RawDiscovery): Promise<ValidatedProduct | null
   const slug = slugify(r.brand, r.model);
   const hint = r.table_hint ? `It appears to be a running ${r.table_hint}. ` : '';
 
-  const prompt = `You are a running gear product validator. Determine if this is a real, commercially-released running product.
+  const prompt = `You are a running gear product validator for a site that reviews performance running gear. Decide whether this is a real, commercially-released product that belongs on it.
+
+Accept: adult running shoes (road, trail, racing), running hydration vests/packs, and running fuel (gels, chews, drink mixes).
+Reject (is_real=false): kids'/youth models, hiking or walking shoes and boots (unless sold as trail running shoes), lifestyle/casual sneakers, gym, tennis or court shoes, apparel, accessories, and entry-level budget models sold mainly as everyday sneakers.
 
 Product name: ${r.raw_name}
 Source: ${r.source}
 ${hint}
 
 Reply in JSON only:
-{"is_real":true/false,"brand":"corrected brand","model":"corrected model","type":"shoe|vest|gel","confidence":0.0-1.0,"reasoning":"one sentence"}`;
+{"is_real":true/false,"brand":"corrected brand","model":"corrected model without gender, colour or size","type":"shoe|vest|gel","confidence":0.0-1.0,"reasoning":"one sentence"}`;
 
   try {
     const response = await ai.chat.completions.create({
       model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
-      max_tokens: 300,
+      max_tokens: 400,
+      response_format: { type: 'json_object' },
       temperature: 0.1,
       messages: [{ role: 'user', content: prompt }],
     });
@@ -465,7 +477,8 @@ Reply in JSON only:
       confidence: parsed.confidence || 0.7,
       reasoning: parsed.reasoning || '',
     };
-  } catch {
+  } catch (e) {
+    console.warn(`      ! validate ${r.brand} ${r.model}: ${e instanceof Error ? e.message : e}`);
     return null;
   }
 }
@@ -486,19 +499,21 @@ Fields: ${fieldSets[v.table]}
 
 Where uncertain, use null. Do NOT guess values. Only return specs you're confident about.
 
-Reply in JSON only with these exact keys.`;
+Reply with a single JSON object whose keys are exactly the field names above (numbers as plain numbers, no units; unknown values as null). No comments, no code fences.`;
 
+  let text = '';
   try {
     const response = await ai.chat.completions.create({
       model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
-      max_tokens: 500,
+      max_tokens: 1500,
       temperature: 0.1,
+      response_format: { type: 'json_object' },
       messages: [{ role: 'user', content: prompt }],
     });
 
-    const text = response.choices[0].message.content || '';
+    text = response.choices[0].message.content || '';
     const jsonMatch = text.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) return null;
+    if (!jsonMatch) throw new Error(`no JSON object in reply (finish_reason=${response.choices[0].finish_reason})`);
 
     const s = JSON.parse(jsonMatch[0]);
 
@@ -539,7 +554,10 @@ Reply in JSON only with these exact keys.`;
       format: s.format || undefined,
       real_food: typeof s.real_food === 'boolean' ? s.real_food : undefined,
     };
-  } catch {
+  } catch (e) {
+    // Log why, with the start of the reply, so a failing run is debuggable.
+    console.warn(`      ! specs ${v.brand} ${v.model}: ${e instanceof Error ? e.message : e}`);
+    if (text) console.warn(`        reply: ${text.slice(0, 300).replace(/\s+/g, ' ')}`);
     return null;
   }
 }
@@ -892,6 +910,10 @@ async function main() {
     }
   }
   console.log(`   ${run.specs_extracted} with specs\n`);
+  if (validated.length > 0 && withSpecs.length === 0 && pendingReview.length === 0) {
+    // Every extraction failed: that's a bug or an API problem, not a quiet day.
+    throw new Error(`spec extraction failed for all ${validated.length} validated products — see warnings above`);
+  }
 
   // ── Phase 5: Amazon Enrichment ─────────────────────────────────
   console.log('── Phase 5: Amazon Enrichment ──');
