@@ -10,6 +10,16 @@
 
 import dotenv from 'dotenv';
 import { createClient } from '@supabase/supabase-js';
+import {
+  extractBuyBoxPrice,
+  extractFallbackPrice,
+  fetchAmazonPage,
+  findAvailableListing,
+  isUnavailablePage,
+  sleep,
+} from './lib/amazon';
+
+export { extractBuyBoxPrice, extractFallbackPrice, isUnavailablePage };
 
 dotenv.config({ path: '.env.local' });
 
@@ -19,7 +29,6 @@ const supabase = createClient(
 );
 
 const DELAY_MS = 2000; // polite delay between Amazon requests
-const TIMEOUT_MS = 12000;
 
 // A price read from the buy box may move this much (as a fraction of the old
 // price) before we treat it as a misread. Sales of 50%+ are rare; bigger
@@ -33,11 +42,6 @@ const MAX_FAILURE_RATE = 0.5;
 
 // ── Amazon AU price scraper ──────────────────────────────────────
 
-function cleanPrice(raw: string): number | null {
-  const n = parseFloat(raw.replace(/,/g, ''));
-  return n > 0 ? n : null;
-}
-
 type ScrapeResult =
   | { status: 'ok'; price_aud: number; in_stock: boolean; source: 'buybox' | 'fallback' }
   | { status: 'blocked' }
@@ -45,76 +49,13 @@ type ScrapeResult =
   | { status: 'unavailable' }
   | { status: 'error'; reason: string };
 
-// Containers Amazon uses for the price the customer actually pays, most
-// specific first. The first a-offscreen span after one of these is the
-// buy-box price, not a Subscribe & Save, list ("RRP") or installment amount.
-const BUYBOX_MARKERS = [
-  'priceToPay',
-  'apexPriceToPay',
-  'id="corePriceDisplay_desktop_feature_div"',
-  'id="corePrice_desktop"',
-  'id="corePrice_feature_div"',
-];
-
-const OFFSCREEN_PRICE = /<span class="a-offscreen"[^>]*>\s*(?:A?\$)?\s*([\d,.]+)\s*<\/span>/i;
-const OFFSCREEN_PRICE_ALL = new RegExp(OFFSCREEN_PRICE.source, 'gi');
-
-function isPlausible(p: number | null): p is number {
-  return p !== null && p >= 10 && p <= 5000;
-}
-
-/** Returns the price from the buy box, or null if no buy box price is found. */
-export function extractBuyBoxPrice(html: string): number | null {
-  for (const marker of BUYBOX_MARKERS) {
-    const at = html.indexOf(marker);
-    if (at === -1) continue;
-    // Only look a short way past the marker so we don't drift into
-    // another section of the page.
-    const m = OFFSCREEN_PRICE.exec(html.slice(at, at + 4000));
-    const p = m ? cleanPrice(m[1]) : null;
-    if (isPlausible(p)) return p;
-  }
-  return null;
-}
-
-/** First plausible a-offscreen price anywhere on the page. */
-export function extractFallbackPrice(html: string): number | null {
-  for (const m of html.matchAll(OFFSCREEN_PRICE_ALL)) {
-    const p = cleanPrice(m[1]);
-    if (isPlausible(p)) return p;
-  }
-  return null;
-}
-
-/** Amazon's "Currently unavailable" box for a listing with no seller. */
-export function isUnavailablePage(html: string): boolean {
-  return /id="outOfStock"|Currently unavailable\./.test(html);
-}
-
-export function isBlockedPage(html: string): boolean {
-  return /captcha|Type the characters you see|api-services-support@amazon\.com|To discuss automated access/i.test(html);
-}
-
 /**
  * Fetch an Amazon AU product page and extract its buy-box price (AUD).
  */
 async function scrapeAmazonPrice(url: string): Promise<ScrapeResult> {
-  let html: string;
-  try {
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        'Accept-Language': 'en-AU,en;q=0.9',
-        'Accept': 'text/html,application/xhtml+xml',
-      },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-    if (res.status === 503 || res.status === 429) return { status: 'blocked' };
-    if (!res.ok) return { status: 'error', reason: `HTTP ${res.status}` };
-    html = await res.text();
-  } catch (e) {
-    return { status: 'error', reason: e instanceof Error ? e.message : String(e) };
-  }
+  const page = await fetchAmazonPage(url);
+  if (page.status !== 'ok') return page;
+  const html = page.html;
 
   const buybox = extractBuyBoxPrice(html);
   // A listing with no buy box that Amazon marks as unavailable has nothing
@@ -122,7 +63,7 @@ async function scrapeAmazonPrice(url: string): Promise<ScrapeResult> {
   // "similar items" product, so don't fall back to it.
   if (buybox === null && isUnavailablePage(html)) return { status: 'unavailable' };
   const price = buybox ?? extractFallbackPrice(html);
-  if (price === null) return { status: isBlockedPage(html) ? 'blocked' : 'no-price' };
+  if (price === null) return { status: 'no-price' };
 
   const outOfStock = /currently unavailable|out of stock|temporarily out/i.test(html);
   const inStock = /In Stock|Add to Cart|Buy Now/i.test(html);
@@ -135,11 +76,11 @@ async function scrapeAmazonPrice(url: string): Promise<ScrapeResult> {
   };
 }
 
-// ── Main ──────────────────────────────────────────────────────────
-
-function sleep(ms: number) {
-  return new Promise(r => setTimeout(r, ms));
+function asinOf(url: string): string | null {
+  return url.match(/\/dp\/(B0[A-Z0-9]{8})/)?.[1] ?? null;
 }
+
+// ── Main ──────────────────────────────────────────────────────────
 
 type ProductTable = 'shoes' | 'vests' | 'gels';
 
@@ -147,6 +88,8 @@ interface Product {
   table: ProductTable;
   id: string;
   name: string;
+  brand: string;
+  model: string;
   amazonUrl: string;
   msrp: number | null; // product's listed price, used as a baseline for new rows
 }
@@ -171,14 +114,14 @@ async function loadProducts(): Promise<Product[]> {
 
   const products: Product[] = [];
   for (const r of shoesRes.data ?? []) {
-    products.push({ table: 'shoes', id: r.id, name: `${r.brand} ${r.model}`, amazonUrl: r.amazon_url, msrp: Number(r.price_usd) || null });
+    products.push({ table: 'shoes', id: r.id, name: `${r.brand} ${r.model}`, brand: r.brand, model: r.model, amazonUrl: r.amazon_url, msrp: Number(r.price_usd) || null });
   }
   for (const r of vestsRes.data ?? []) {
-    products.push({ table: 'vests', id: r.id, name: `${r.brand} ${r.model}`, amazonUrl: r.amazon_url, msrp: Number(r.price_usd) || null });
+    products.push({ table: 'vests', id: r.id, name: `${r.brand} ${r.model}`, brand: r.brand, model: r.model, amazonUrl: r.amazon_url, msrp: Number(r.price_usd) || null });
   }
   for (const r of gelsRes.data ?? []) {
     // Gels store a per-serving price, which can't be compared with a pack price.
-    products.push({ table: 'gels', id: r.id, name: `${r.brand} ${r.product}`, amazonUrl: r.amazon_url, msrp: null });
+    products.push({ table: 'gels', id: r.id, name: `${r.brand} ${r.product}`, brand: r.brand, model: r.product, amazonUrl: r.amazon_url, msrp: null });
   }
   return products;
 }
@@ -225,6 +168,7 @@ async function main() {
   let failed = 0;
   let blocked = 0;
   let unavailable = 0;
+  let relinked = 0;
   let suspect = 0;
   let priceChanges = 0;
 
@@ -235,11 +179,47 @@ async function main() {
 
     if (i > 0 && i % 20 === 0) {
       const pct = Math.round((i / products.length) * 100);
-      console.log(`   ... ${i}/${products.length} (${pct}%) updated=${updated} added=${added} unavailable=${unavailable} failed=${failed} blocked=${blocked} suspect=${suspect}`);
+      console.log(`   ... ${i}/${products.length} (${pct}%) updated=${updated} added=${added} relinked=${relinked} unavailable=${unavailable} failed=${failed} blocked=${blocked} suspect=${suspect}`);
     }
 
-    const result = await scrapeAmazonPrice(product.amazonUrl);
-    await sleep(DELAY_MS);
+    // A product with only an Amazon search link (discovery found no listing
+    // yet) has no price to read: go straight to looking for a listing.
+    let result: ScrapeResult = { status: 'unavailable' };
+    if (asinOf(product.amazonUrl)) {
+      result = await scrapeAmazonPrice(product.amazonUrl);
+      await sleep(DELAY_MS);
+    }
+
+    // The linked listing is often one size or colour that has sold out.
+    // Look for a listing of the same product that can be bought, and point
+    // the product's Amazon link at it.
+    if (result.status === 'unavailable') {
+      const current = asinOf(product.amazonUrl);
+      const listing = await findAvailableListing(product.brand, product.model, {
+        maxCandidates: 4,
+        delayMs: DELAY_MS,
+        skipAsins: current ? [current] : [],
+      });
+      await sleep(DELAY_MS);
+      if (listing === 'blocked') {
+        blocked++;
+        continue;
+      }
+      if (listing) {
+        const { error } = await supabase
+          .from(product.table)
+          .update({ amazon_url: listing.url })
+          .eq('id', product.id);
+        if (error) {
+          console.warn(`   ! ${name}: could not update amazon_url: ${error.message}`);
+        } else {
+          relinked++;
+          console.log(`   ~ ${name}: relinked ${current ?? product.amazonUrl} → ${listing.asin} ("${listing.title.slice(0, 60)}")`);
+          product.amazonUrl = listing.url;
+          result = { status: 'ok', price_aud: listing.price_aud, in_stock: true, source: 'buybox' };
+        }
+      }
+    }
 
     if (result.status === 'blocked') {
       blocked++;
@@ -286,6 +266,7 @@ async function main() {
     }
 
     const live = {
+      url: product.amazonUrl,
       price_usd: result.price_aud,
       in_stock: result.in_stock,
       stock_label: result.in_stock ? 'in stock' : 'out',
@@ -297,7 +278,6 @@ async function main() {
           product_table: product.table,
           product_id: product.id,
           retailer: 'amazon',
-          url: product.amazonUrl,
           ...live,
         });
 
@@ -353,6 +333,7 @@ async function main() {
   console.log(`  newly tracked: ${added}`);
   console.log(`  unchanged: ${unchanged}`);
   console.log(`  failed: ${failed}`);
+  console.log(`  relinked to an in-stock listing: ${relinked}`);
   console.log(`  unavailable on Amazon (marked out of stock): ${unavailable}`);
   console.log(`  blocked by Amazon: ${blocked}`);
   console.log(`  suspect (ignored): ${suspect}`);

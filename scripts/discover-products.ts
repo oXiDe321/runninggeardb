@@ -13,6 +13,7 @@
 import dotenv from 'dotenv';
 import { createClient } from '@supabase/supabase-js';
 import OpenAI from 'openai';
+import { findAvailableListing } from './lib/amazon';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -510,40 +511,11 @@ function meetsMinSpecs(specs: ExtractedSpecs, table: string): boolean {
 // ── Phase 5: Amazon Enrichment ────────────────────────────────────
 
 async function enrichWithAmazon(brand: string, model: string): Promise<{ asin: string; imageUrl: string; amazonUrl: string } | null> {
-  try {
-    const query = encodeURIComponent(`${brand} ${model}`);
-    const searchHtml = await fetchHtml(`https://${AMAZON_BASE}/s?k=${query}`);
-
-    const asinMatch = searchHtml.match(/\/dp\/(B0[A-Z0-9]{8})/);
-    if (!asinMatch) return null;
-
-    const asin = asinMatch[1];
-    const productHtml = await fetchHtml(`https://${AMAZON_BASE}/dp/${asin}`);
-    await sleep(1500);
-
-    const imageMatch = productHtml.match(/"hiRes":"([^"]+)"/);
-    if (imageMatch) {
-      const fullUrl = imageMatch[1].replace(/\\/g, '');
-      const imageId = fullUrl.split('/I/')[1]?.split('._')[0];
-      if (imageId) {
-        return {
-          asin,
-          imageUrl: `https://m.media-amazon.com/images/I/${imageId}._AC_SL1500_.jpg`,
-          amazonUrl: `https://${AMAZON_BASE}/dp/${asin}?tag=${AFFILIATE_TAG}`,
-        };
-      }
-    }
-
-    // Fallback: extract image from search results
-    const searchImage = searchHtml.match(/https:\/\/m\.media-amazon\.com\/images\/I\/[a-zA-Z0-9%._-]+\._AC_SL1500_\.jpg/);
-    return {
-      asin,
-      imageUrl: searchImage ? searchImage[0] : '',
-      amazonUrl: `https://${AMAZON_BASE}/dp/${asin}?tag=${AFFILIATE_TAG}`,
-    };
-  } catch {
-    return null;
-  }
+  // Only link to a listing that matches the product and can be bought right
+  // now; the first search result is often one sold-out size or another model.
+  const listing = await findAvailableListing(brand, model, { maxCandidates: 5, delayMs: 2000 });
+  if (!listing || listing === 'blocked') return null;
+  return { asin: listing.asin, imageUrl: listing.imageUrl ?? '', amazonUrl: listing.url };
 }
 
 // ── Phase 6: Insert + Generate Content ─────────────────────────────
