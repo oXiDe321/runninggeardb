@@ -348,7 +348,7 @@ export async function discoverFromReddit(): Promise<RawDiscovery[]> {
 }
 
 // Words in Amazon titles that aren't part of the model name.
-const AMAZON_NOISE = /\b(?:men'?s|mens|women'?s|womens|unisex|adult|kids'?|running|trail|road|shoes?|sneakers?|trainers?|athletic|sports?|hydration|vests?|packs?|energy|gels?|chews?|new|release|lightweight|cushioned|comfortable|comfort|casual|lifestyle|performance|walking|hiking|gym|and|with|for)\b/gi;
+const AMAZON_NOISE = /\b(?:men'?s|mens|women'?s|womens|unisex|adult|kids'?|running|trail|road|shoes?|sneakers?|trainers?|athletic|sports?|hydration|vests?|packs?|energy|gels?|chews?|new|release|lightweight|cushioned|comfortable|comfort|casual|lifestyle|performance|walking|hiking|gym|man|woman|men|women|and|with|for)\b/gi;
 
 /**
  * Brand and model from an Amazon result title such as "Men's Fresh Foam X
@@ -356,10 +356,14 @@ const AMAZON_NOISE = /\b(?:men'?s|mens|women'?s|womens|unisex|adult|kids'?|runni
  * colour and pack size follow it) and drops generic words.
  */
 export function amazonProductName(title: string): { brand: string; model: string; raw_name: string } | null {
-  const head = title.split(/\s*(?:,|\||\(|\[|\s-\s|\s–\s|\b(?:box|pack|case) of\b|\bcompatible\b|\b\d+\s*x\s)\s*/i)[0];
+  // Amazon sometimes runs words together ("Clifton 10Sneaker", "Bondi 9 SneakerMan").
+  const unglued = title.replace(/([a-z0-9])(Sneakers?|Shoes?|Running|Trainers?|Man|Woman|Mens?|Womens?)\b/g, '$1 $2');
+  const head = unglued.split(/\s*(?:,|\||\(|\[|\s-\s|\s–\s|\b(?:box|pack|case) of\b|\bcompatible\b|\b\d+\s*x\s)\s*/i)[0];
   const found = extractProductName(head.replace(/\b(?:men'?s|mens|women'?s|womens|unisex)\b/gi, ' '));
   if (!found) return null;
-  const model = found.model.replace(AMAZON_NOISE, ' ').replace(/\s+/g, ' ').trim();
+  const model = found.model.replace(AMAZON_NOISE, ' ').replace(/\s+/g, ' ').trim()
+    // "BLOKS" -> "Bloks"; short codes like GTX or PF30 stay as they are.
+    .replace(/\b[A-Z]{4,}\b/g, (w) => w[0] + w.slice(1).toLowerCase());
   // Needs a real name, not just a product code or a lone word like "Pro".
   if (model.length < 3 || !/[a-z]{3}/i.test(model)) return null;
   return { brand: found.brand, model, raw_name: `${found.brand} ${model}` };
