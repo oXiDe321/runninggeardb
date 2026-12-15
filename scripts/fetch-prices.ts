@@ -42,6 +42,7 @@ type ScrapeResult =
   | { status: 'ok'; price_aud: number; in_stock: boolean; source: 'buybox' | 'fallback' }
   | { status: 'blocked' }
   | { status: 'no-price' }
+  | { status: 'unavailable' }
   | { status: 'error'; reason: string };
 
 // Containers Amazon uses for the price the customer actually pays, most
@@ -85,6 +86,11 @@ export function extractFallbackPrice(html: string): number | null {
   return null;
 }
 
+/** Amazon's "Currently unavailable" box for a listing with no seller. */
+export function isUnavailablePage(html: string): boolean {
+  return /id="outOfStock"|Currently unavailable\./.test(html);
+}
+
 export function isBlockedPage(html: string): boolean {
   return /captcha|Type the characters you see|api-services-support@amazon\.com|To discuss automated access/i.test(html);
 }
@@ -111,6 +117,10 @@ async function scrapeAmazonPrice(url: string): Promise<ScrapeResult> {
   }
 
   const buybox = extractBuyBoxPrice(html);
+  // A listing with no buy box that Amazon marks as unavailable has nothing
+  // to sell: any other price on the page belongs to a sponsored or
+  // "similar items" product, so don't fall back to it.
+  if (buybox === null && isUnavailablePage(html)) return { status: 'unavailable' };
   const price = buybox ?? extractFallbackPrice(html);
   if (price === null) return { status: isBlockedPage(html) ? 'blocked' : 'no-price' };
 
@@ -214,6 +224,7 @@ async function main() {
   let unchanged = 0;
   let failed = 0;
   let blocked = 0;
+  let unavailable = 0;
   let suspect = 0;
   let priceChanges = 0;
 
@@ -224,7 +235,7 @@ async function main() {
 
     if (i > 0 && i % 20 === 0) {
       const pct = Math.round((i / products.length) * 100);
-      console.log(`   ... ${i}/${products.length} (${pct}%) updated=${updated} added=${added} failed=${failed} blocked=${blocked} suspect=${suspect}`);
+      console.log(`   ... ${i}/${products.length} (${pct}%) updated=${updated} added=${added} unavailable=${unavailable} failed=${failed} blocked=${blocked} suspect=${suspect}`);
     }
 
     const result = await scrapeAmazonPrice(product.amazonUrl);
@@ -232,6 +243,19 @@ async function main() {
 
     if (result.status === 'blocked') {
       blocked++;
+      continue;
+    }
+    if (result.status === 'unavailable') {
+      // Keep the last real price, but stop showing it as buyable.
+      unavailable++;
+      console.warn(`   - ${name}: unavailable on Amazon AU (${product.amazonUrl})`);
+      if (existing) {
+        const { error } = await supabase
+          .from('retailer_prices')
+          .update({ in_stock: false, stock_label: 'unavailable', checked_at: new Date().toISOString() })
+          .eq('id', existing.id);
+        if (error) console.warn(`   ! ${name}: update failed: ${error.message}`);
+      }
       continue;
     }
     if (result.status !== 'ok') {
@@ -329,6 +353,7 @@ async function main() {
   console.log(`  newly tracked: ${added}`);
   console.log(`  unchanged: ${unchanged}`);
   console.log(`  failed: ${failed}`);
+  console.log(`  unavailable on Amazon (marked out of stock): ${unavailable}`);
   console.log(`  blocked by Amazon: ${blocked}`);
   console.log(`  suspect (ignored): ${suspect}`);
   console.log(`  price changes logged: ${priceChanges}`);
