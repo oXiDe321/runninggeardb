@@ -142,7 +142,7 @@ export default function PriceTable({ products }: { products: ProductPrice[] }) {
                 {p.msrp ? `$${p.msrp}` : '—'}
               </span>
               <span className={`text-right font-mono text-[12px] ${(p.discount_pct ?? 0) > 0 ? 'text-moss font-semibold' : 'text-ink-50'}`}>
-                {p.discount_pct ? `${p.discount_pct}% off` : '—'}
+                {(p.discount_pct ?? 0) > 0 ? `${p.discount_pct}% off` : '—'}
               </span>
               <span className="text-right font-mono text-[11px] text-ink-50">
                 {p.low_90d != null ? `$${p.low_90d}–$${p.high_90d}` : '—'}

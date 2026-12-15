@@ -131,7 +131,9 @@ export async function getAllProductPrices(): Promise<ProductPrice[]> {
     const history = phMap.get(key) ?? [];
     const currentPrice = rp?.prices[0]?.price_usd ?? null;
     const msrp = product[msrpField] ?? null;
-    const discountPct = currentPrice && msrp && msrp > 0
+    // Fuel RRPs are per serving but Amazon sells boxes and multipacks, so a
+    // discount against RRP is only meaningful for shoes and vests.
+    const discountPct = kind !== 'gel' && currentPrice && msrp && msrp > 0
       ? Math.round(((msrp - currentPrice) / msrp) * 100)
       : null;
 

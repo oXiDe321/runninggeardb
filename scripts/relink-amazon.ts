@@ -33,6 +33,7 @@ interface Product {
   model: string;
   amazonUrl: string | null;
   imageUrl: string | null;
+  msrp: number | null; // shoes and vests only; fuel RRPs are per serving
 }
 
 function arg(name: string, fallback: number): number {
@@ -42,17 +43,17 @@ function arg(name: string, fallback: number): number {
 
 async function loadProducts(): Promise<Product[]> {
   const [shoes, vests, gels] = await Promise.all([
-    supabase.from('shoes').select('id, brand, model, amazon_url, image_url').eq('published', true),
-    supabase.from('vests').select('id, brand, model, amazon_url, image_url').eq('published', true),
+    supabase.from('shoes').select('id, brand, model, amazon_url, image_url, price_usd').eq('published', true),
+    supabase.from('vests').select('id, brand, model, amazon_url, image_url, price_usd').eq('published', true),
     supabase.from('gels').select('id, brand, product, amazon_url, image_url').eq('published', true),
   ]);
   for (const [t, r] of [['shoes', shoes], ['vests', vests], ['gels', gels]] as const) {
     if (r.error) throw new Error(`could not load ${t}: ${r.error.message}`);
   }
   const out: Product[] = [];
-  for (const r of shoes.data ?? []) out.push({ table: 'shoes', id: r.id, brand: r.brand, model: r.model, amazonUrl: r.amazon_url, imageUrl: r.image_url });
-  for (const r of vests.data ?? []) out.push({ table: 'vests', id: r.id, brand: r.brand, model: r.model, amazonUrl: r.amazon_url, imageUrl: r.image_url });
-  for (const r of gels.data ?? []) out.push({ table: 'gels', id: r.id, brand: r.brand, model: r.product, amazonUrl: r.amazon_url, imageUrl: r.image_url });
+  for (const r of shoes.data ?? []) out.push({ table: 'shoes', id: r.id, brand: r.brand, model: r.model, amazonUrl: r.amazon_url, imageUrl: r.image_url, msrp: Number(r.price_usd) || null });
+  for (const r of vests.data ?? []) out.push({ table: 'vests', id: r.id, brand: r.brand, model: r.model, amazonUrl: r.amazon_url, imageUrl: r.image_url, msrp: Number(r.price_usd) || null });
+  for (const r of gels.data ?? []) out.push({ table: 'gels', id: r.id, brand: r.brand, model: r.product, amazonUrl: r.amazon_url, imageUrl: r.image_url, msrp: null });
   return out;
 }
 
@@ -105,6 +106,8 @@ async function main() {
     const listing = await findInStockListing(p.brand, p.model, {
       delayMs: DELAY_MS,
       skipAsins: current ? [current] : [],
+      // RRPs may be USD while Amazon AU is AUD, so allow generous headroom.
+      maxPrice: p.msrp ? p.msrp * 2.5 : undefined,
     });
     if (!listing) {
       notFound++;
