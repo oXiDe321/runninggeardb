@@ -31,9 +31,10 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
       .eq('published', true),
   ]);
 
+  const base = { shoes: 'reviews', vests: 'vests', gels: 'gels' } as const;
   const reviews = (table: 'shoes' | 'vests' | 'gels', rows: { slug: string; human_edited_at: string | null; created_at: string }[] | null) =>
     (rows ?? []).map((r) => ({
-      url: `${SITE}/reviews/${r.slug}`,
+      url: `${SITE}/${base[table]}/${r.slug}`,
       lastModified: new Date(r.human_edited_at ?? r.created_at),
       changeFrequency: 'weekly' as const,
       priority: 0.8,
@@ -46,6 +47,8 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     { url: `${SITE}/vests`,        lastModified: NOW, changeFrequency: 'weekly',  priority: 0.7 },
     { url: `${SITE}/gels`,         lastModified: NOW, changeFrequency: 'weekly',  priority: 0.7 },
     { url: `${SITE}/compare`,      lastModified: NOW, changeFrequency: 'monthly', priority: 0.6 },
+    { url: `${SITE}/deals`,        lastModified: NOW, changeFrequency: 'daily',   priority: 0.9 },
+    { url: `${SITE}/prices`,       lastModified: NOW, changeFrequency: 'daily',   priority: 0.7 },
     { url: `${SITE}/finder`,       lastModified: NOW, changeFrequency: 'monthly', priority: 0.9 },
 
     { url: `${SITE}/blog`,         lastModified: NOW, changeFrequency: 'daily',   priority: 0.7 },

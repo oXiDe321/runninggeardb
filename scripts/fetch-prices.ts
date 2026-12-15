@@ -10,6 +10,7 @@
 
 import dotenv from 'dotenv';
 import { createClient } from '@supabase/supabase-js';
+import { asinFromUrl, fetchAmazonPage, readListing, sleep, type ScrapeResult } from './amazon-page';
 
 dotenv.config({ path: '.env.local' });
 
@@ -19,7 +20,6 @@ const supabase = createClient(
 );
 
 const DELAY_MS = 2000; // polite delay between Amazon requests
-const TIMEOUT_MS = 12000;
 
 // A price read from the buy box may move this much (as a fraction of the old
 // price) before we treat it as a misread. Sales of 50%+ are rare; bigger
@@ -33,118 +33,12 @@ const MAX_FAILURE_RATE = 0.5;
 
 // ── Amazon AU price scraper ──────────────────────────────────────
 
-function cleanPrice(raw: string): number | null {
-  const n = parseFloat(raw.replace(/,/g, ''));
-  return n > 0 ? n : null;
-}
-
-type ScrapeResult =
-  | { status: 'ok'; price_aud: number; in_stock: boolean; source: 'buybox' | 'fallback' }
-  | { status: 'unavailable' }
-  | { status: 'blocked' }
-  | { status: 'no-price' }
-  | { status: 'error'; reason: string };
-
-// Containers Amazon uses for the price the customer actually pays, most
-// specific first. The first a-offscreen span after one of these is the
-// buy-box price, not a Subscribe & Save, list ("RRP") or installment amount.
-const BUYBOX_MARKERS = [
-  'priceToPay',
-  'apexPriceToPay',
-  'id="corePriceDisplay_desktop_feature_div"',
-  'id="corePrice_desktop"',
-  'id="corePrice_feature_div"',
-];
-
-const OFFSCREEN_PRICE = /<span class="a-offscreen"[^>]*>\s*(?:A?\$)?\s*([\d,.]+)\s*<\/span>/i;
-const OFFSCREEN_PRICE_ALL = new RegExp(OFFSCREEN_PRICE.source, 'gi');
-
-function isPlausible(p: number | null): p is number {
-  return p !== null && p >= 10 && p <= 5000;
-}
-
-/** Returns the price from the buy box, or null if no buy box price is found. */
-export function extractBuyBoxPrice(html: string): number | null {
-  for (const marker of BUYBOX_MARKERS) {
-    const at = html.indexOf(marker);
-    if (at === -1) continue;
-    // Only look a short way past the marker so we don't drift into
-    // another section of the page.
-    const m = OFFSCREEN_PRICE.exec(html.slice(at, at + 4000));
-    const p = m ? cleanPrice(m[1]) : null;
-    if (isPlausible(p)) return p;
-  }
-  return null;
-}
-
-/** First plausible a-offscreen price anywhere on the page. */
-export function extractFallbackPrice(html: string): number | null {
-  for (const m of html.matchAll(OFFSCREEN_PRICE_ALL)) {
-    const p = cleanPrice(m[1]);
-    if (isPlausible(p)) return p;
-  }
-  return null;
-}
-
-/**
- * True when the listing itself says it can't be bought ("Currently
- * unavailable", "Temporarily out of stock"). Only the availability and
- * out-of-stock blocks are checked, because the same words appear in
- * carousels for other products.
- */
-export function isUnavailable(html: string): boolean {
-  if (/id="outOfStock"/.test(html)) return true;
-  const at = html.indexOf('id="availability"');
-  if (at === -1) return false;
-  return /currently unavailable|temporarily out of stock|out of stock/i.test(html.slice(at, at + 1500));
-}
-
-export function isBlockedPage(html: string): boolean {
-  return /captcha|Type the characters you see|api-services-support@amazon\.com|To discuss automated access/i.test(html);
-}
-
-/**
- * Fetch an Amazon AU product page and extract its buy-box price (AUD).
- */
 async function scrapeAmazonPrice(url: string): Promise<ScrapeResult> {
-  let html: string;
-  try {
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        'Accept-Language': 'en-AU,en;q=0.9',
-        'Accept': 'text/html,application/xhtml+xml',
-      },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-    if (res.status === 503 || res.status === 429) return { status: 'blocked' };
-    if (!res.ok) return { status: 'error', reason: `HTTP ${res.status}` };
-    html = await res.text();
-  } catch (e) {
-    return { status: 'error', reason: e instanceof Error ? e.message : String(e) };
-  }
-
-  // An unavailable listing has no buy box. Any price on the page then
-  // belongs to a sponsored or "similar items" product, so don't take one.
-  if (isUnavailable(html)) return { status: 'unavailable' };
-
-  const buybox = extractBuyBoxPrice(html);
-  const price = buybox ?? extractFallbackPrice(html);
-  if (price === null) return { status: isBlockedPage(html) ? 'blocked' : 'no-price' };
-
-  return {
-    status: 'ok',
-    price_aud: price,
-    in_stock: true,
-    source: buybox !== null ? 'buybox' : 'fallback',
-  };
+  const page = await fetchAmazonPage(url);
+  return page.status === 'ok' ? readListing(page.html) : page;
 }
 
 // ── Main ──────────────────────────────────────────────────────────
-
-function sleep(ms: number) {
-  return new Promise(r => setTimeout(r, ms));
-}
 
 type ProductTable = 'shoes' | 'vests' | 'gels';
 
@@ -186,7 +80,8 @@ async function loadProducts(): Promise<Product[]> {
     // Gels store a per-serving price, which can't be compared with a pack price.
     products.push({ table: 'gels', id: r.id, name: `${r.brand} ${r.product}`, amazonUrl: r.amazon_url, msrp: null });
   }
-  return products;
+  // Only product pages (/dp/ASIN) can be priced; search links can't.
+  return products.filter((p) => asinFromUrl(p.amazonUrl) !== null);
 }
 
 async function main() {

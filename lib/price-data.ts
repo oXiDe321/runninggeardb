@@ -26,6 +26,48 @@ export interface ProductPrice {
   price_history: PriceHistoryPoint[];
 }
 
+/** Site path of a product's review page. Vests and gels have their own routes. */
+export function productPath(kind: ProductPrice['kind'], slug: string): string {
+  return kind === 'vest' ? `/vests/${slug}` : kind === 'gel' ? `/gels/${slug}` : `/reviews/${slug}`;
+}
+
+export interface Deal {
+  product: ProductPrice;
+  /** Price the deal is measured against: the higher of the 90-day high and MSRP. */
+  was: number;
+  pct_off: number;
+  /** True when today's price is the lowest seen in 90 days. */
+  low_90d: boolean;
+}
+
+/**
+ * Products that are on sale right now, biggest saving first. A product
+ * counts when its current in-stock price is at least `minPct` below its
+ * 90-day high or its MSRP. Gels store a per-serving MSRP, so only their
+ * price history is used.
+ */
+export function findDeals(products: ProductPrice[], minPct = 10): Deal[] {
+  const deals: Deal[] = [];
+  for (const p of products) {
+    if (p.current_price == null) continue;
+    const refs = [p.high_90d, p.kind === 'gel' ? null : p.msrp].filter(
+      (x): x is number => x != null && x > 0,
+    );
+    if (refs.length === 0) continue;
+    const was = Math.max(...refs);
+    const pct = Math.round(((was - p.current_price) / was) * 100);
+    // Guard against misreads: a 70%+ "saving" is almost always bad data.
+    if (pct < minPct || pct > 70) continue;
+    deals.push({
+      product: p,
+      was,
+      pct_off: pct,
+      low_90d: p.low_90d != null && p.current_price <= p.low_90d,
+    });
+  }
+  return deals.sort((a, b) => b.pct_off - a.pct_off);
+}
+
 export async function getAllProductPrices(): Promise<ProductPrice[]> {
   // Fetch products from all three tables
   const [shoesRes, vestsRes, gelsRes] = await Promise.all([

@@ -4,7 +4,7 @@ import { useMemo, useState } from 'react';
 import Image from 'next/image';
 import Link from 'next/link';
 import PriceSparkline from '@/components/price-sparkline';
-import type { ProductPrice, PriceHistoryPoint } from '@/lib/price-data';
+import { productPath, type ProductPrice, type PriceHistoryPoint } from '@/lib/price-data';
 
 type Kind = 'all' | 'shoe' | 'vest' | 'gel';
 
@@ -116,7 +116,7 @@ export default function PriceTable({ products }: { products: ProductPrice[] }) {
           return (
             <Link
               key={`${p.kind}:${p.id}`}
-              href={`/reviews/${p.slug}`}
+              href={productPath(p.kind, p.slug)}
               className="grid grid-cols-[40px_48px_2fr_80px_80px_72px_100px_80px_100px] items-center gap-3 border-b border-rule-soft px-4 py-3 no-underline hover:bg-sand-deep/30"
             >
               <span className="font-mono text-[12px] text-ink-50">
