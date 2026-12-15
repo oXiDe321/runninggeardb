@@ -396,7 +396,7 @@ Reply in JSON only:
 
   try {
     const response = await ai.chat.completions.create({
-      model: 'deepseek-chat',
+      model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
       max_tokens: 300,
       temperature: 0.1,
       messages: [{ role: 'user', content: prompt }],
@@ -443,7 +443,7 @@ Reply in JSON only with these exact keys.`;
 
   try {
     const response = await ai.chat.completions.create({
-      model: 'deepseek-chat',
+      model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
       max_tokens: 500,
       temperature: 0.1,
       messages: [{ role: 'user', content: prompt }],
@@ -713,7 +713,7 @@ Critical rules:
 - No affiliate CTAs`;
 
   const response = await ai.chat.completions.create({
-    model: 'deepseek-chat',
+    model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
     max_tokens: 2500,
     temperature: 0.5,
     messages: [{ role: 'user', content: prompt }],

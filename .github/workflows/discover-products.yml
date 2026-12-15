@@ -7,7 +7,10 @@ name: Discover Products Daily
 
 on:
   schedule:
-    - cron: '0 21 * * *'  # 8am AEDT daily
+    # 21:00 UTC (7am Brisbane / 8am AEDT). DeepSeek's peak hours are
+    # 01:00-04:00 and 06:00-10:00 UTC on weekdays; outside them it's half
+    # price, so this run and its 90-minute timeout stay off-peak.
+    - cron: '0 21 * * *'
   workflow_dispatch:
     inputs:
       limit:

@@ -128,7 +128,7 @@ Write the post now:`;
   console.log(`  Generating: ${brief.title}...`);
 
   const response = await ai.chat.completions.create({
-    model: 'deepseek-chat',
+    model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
     max_tokens: 2500,
     temperature: 0.7,
     messages: [{ role: 'user', content: prompt }],

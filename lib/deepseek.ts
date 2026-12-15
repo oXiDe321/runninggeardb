@@ -99,7 +99,7 @@ Critical rules:
 - No affiliate CTAs, no "buy now" language — this is analysis, not sales copy`;
 
   const response = await deepseek.chat.completions.create({
-    model: 'deepseek-chat',
+    model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
     max_tokens: 2500,
     temperature: 0.5,
     messages: [{ role: 'user', content: prompt }],
@@ -132,7 +132,7 @@ Requirements:
 Write in a conversational but authoritative tone. A runner should feel like an expert is giving them practical advice.`;
 
   const response = await deepseek.chat.completions.create({
-    model: 'deepseek-chat',
+    model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
     max_tokens: 2000,
     messages: [{ role: 'user', content: prompt }],
   });

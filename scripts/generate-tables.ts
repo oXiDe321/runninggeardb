@@ -80,7 +80,7 @@ async function main() {
 
     try {
       const response = await ai.chat.completions.create({
-        model: 'deepseek-chat',
+        model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
         max_tokens: 2800,
         temperature: 0.7,
         messages: [{ role: 'user', content: update.tablePrompt }],
