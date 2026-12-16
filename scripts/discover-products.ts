@@ -420,6 +420,8 @@ const KEY_BRAND_ALIASES: Array<[RegExp, string]> = [
   [/\bskratch labs\b/g, 'skratch'],
   [/\bthe north face\b/g, 'tnf'],
   [/\btopo athletic\b/g, 'topo'],
+  [/\bnb\b/g, 'new balance'], // old slugs like nb-fuelcell-rebel-v5
+  [/\bon running\b/g, 'on'],
 ];
 // The brand name and slug prefix the site already uses for brands that go by
 // several names, so new products sit next to the existing ones.
@@ -441,22 +443,52 @@ function canonicalBrand(raw: string): { display: string; slug: string } {
 // Words that don't tell two products apart ("GU Energy Original Gel" = "GU Original Gel").
 const FILLER_TOKENS = new Set(['energy', 'labs', 'nutrition', 'original', 'gel', 'gels', 'dual', 'source', 'endurance', 'running', 'shoe', 'shoes', 'mens', 'men', 'womens', 'the', 'and', 'co', 'company']);
 
-/** Brand-alias-aware, order-independent key for a product name or slug. */
-export function productKey(name: string): string {
+function keyTokens(name: string): string[] {
   let t = name.toLowerCase().replace(/&/g, ' and ').replace(/['’]/g, '').replace(/[^a-z0-9]+/g, ' ');
   for (const [re, to] of KEY_BRAND_ALIASES) t = t.replace(re, to);
   t = t.replace(/\b(caffeine|caffeinated|caff)\b/g, 'caf');
   t = t.replace(/\b([a-z]{1,3}) (\d+)\b/g, '$1$2'); // "PF 30" = "PF30"
-  const tokens = t.split(' ').filter(w => w && !FILLER_TOKENS.has(w));
-  return [...new Set(tokens)].sort().join(' ');
+  return [...new Set(t.split(' ').filter(w => w && !FILLER_TOKENS.has(w)))];
 }
 
-type ExistingProducts = { exact: Set<string>; normalized: Map<string, string>; keys: Map<string, string> };
+/** Brand-alias-aware, order-independent key for a product name or slug. */
+export function productKey(name: string): string {
+  return keyTokens(name).sort().join(' ');
+}
+
+/**
+ * A shoe's model line and version: "New Balance FuelCell Rebel v5" ->
+ * { line: 'balance fuelcell new rebel', version: 5 }. Null if there's no
+ * trailing version number.
+ */
+export function modelVersion(name: string): { line: string; version: number } | null {
+  const tokens = keyTokens(name);
+  const last = tokens[tokens.length - 1];
+  const m = last?.match(/^v?(\d{1,2})$/);
+  if (!m || tokens.length < 3) return null;
+  return { line: tokens.slice(0, -1).sort().join(' '), version: Number(m[1]) };
+}
+
+/** Name of a newer version of the same shoe in `others`, if there is one. */
+function newerVersion(name: string, others: Iterable<[string, number, string]>): string | null {
+  const mv = modelVersion(name);
+  if (!mv) return null;
+  for (const [line, version, label] of others) if (line === mv.line && version > mv.version) return label;
+  return null;
+}
+
+type ExistingProducts = {
+  exact: Set<string>;
+  normalized: Map<string, string>;
+  keys: Map<string, string>;
+  shoeVersions: Array<[string, number, string]>; // [model line, version, slug]
+};
 
 async function getExistingSlugs(): Promise<ExistingProducts> {
   const exact = new Set<string>();
   const normalized = new Map<string, string>();
   const keys = new Map<string, string>();
+  const shoeVersions: Array<[string, number, string]> = [];
   const normalize = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 
   // Unpublished rows count too: their slugs are taken.
@@ -467,9 +499,11 @@ async function getExistingSlugs(): Promise<ExistingProducts> {
       exact.add(row.slug);
       normalized.set(normalize(row.slug), row.slug);
       keys.set(productKey(row.slug.replace(/-/g, ' ')), row.slug);
+      const mv = table === 'shoes' ? modelVersion(row.slug.replace(/-/g, ' ')) : null;
+      if (mv) shoeVersions.push([mv.line, mv.version, row.slug]);
     }
   }
-  return { exact, normalized, keys };
+  return { exact, normalized, keys, shoeVersions };
 }
 
 function isDuplicate(slug: string, existing: ExistingProducts): string | null {
@@ -937,9 +971,20 @@ async function main() {
     // The validator may clean up the name, so check for duplicates again.
     const dupAfter = v ? isDuplicate(v.slug, existing) : null;
     const keyAfter = v ? productKey(`${v.brand} ${v.model}`) : '';
+    // Skip superseded shoes (Rebel v2 when v5 is on the site or in this batch).
+    const batchVersions = validated.filter(x => x.v.table === 'shoes').flatMap(x => {
+      const mv = modelVersion(`${x.v.brand} ${x.v.model}`);
+      return mv ? [[mv.line, mv.version, x.v.slug] as [string, number, string]] : [];
+    });
+    const newer = v?.table === 'shoes'
+      ? newerVersion(`${v.brand} ${v.model}`, [...existing.shoeVersions, ...batchVersions])
+      : null;
     if (v && (dupAfter || validated.some(x => productKey(`${x.v.brand} ${x.v.model}`) === keyAfter))) {
       run.deduplicated++;
       console.log(`✗ duplicate (${dupAfter ?? 'already in this batch'})`);
+    } else if (v && newer) {
+      run.deduplicated++;
+      console.log(`✗ older model (newer version: ${newer})`);
     } else if (v && v.confidence >= minConfidence) {
       run.validated++;
       validated.push({ v, discovery: d });
