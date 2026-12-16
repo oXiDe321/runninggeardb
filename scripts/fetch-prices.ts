@@ -30,6 +30,10 @@ const MAX_CHANGE_BUYBOX = 0.6;
 const MAX_CHANGE_FALLBACK = 0.25;
 // Fail the run when more than this share of products couldn't be priced.
 const MAX_FAILURE_RATE = 0.5;
+// Rows that were never priced from Amazon hold a seeded price, which for
+// older products is the US RRP. A first real buy-box price is accepted
+// anywhere in this band around it (A$ is ~1.55x US$, plus sale/markup room).
+const SEED_BAND = { min: 0.4, max: 2.4 };
 
 // ── Amazon AU price scraper ──────────────────────────────────────
 
@@ -103,6 +107,19 @@ async function main() {
     .eq('retailer', 'amazon');
   if (priceRowsErr) {
     throw new Error(`could not load retailer_prices: ${priceRowsErr.message}`);
+  }
+
+  // Products that have had at least one real Amazon price.
+  const observed = new Set<string>();
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase
+      .from('price_history')
+      .select('product_table, product_id')
+      .eq('retailer', 'amazon')
+      .range(from, from + 999);
+    if (error) throw new Error(`could not load price_history: ${error.message}`);
+    for (const r of data ?? []) observed.add(`${r.product_table}:${r.product_id}`);
+    if (!data || data.length < 1000) break;
   }
 
   const productKeys = new Set(products.map((p) => `${p.table}:${p.id}`));
@@ -195,7 +212,11 @@ async function main() {
     // A product with no baseline at all only takes a buy-box price.
     const limit = result.source === 'buybox' ? MAX_CHANGE_BUYBOX : MAX_CHANGE_FALLBACK;
     const change = baseline > 0 ? Math.abs(result.price_aud - baseline) / baseline : null;
-    if ((change !== null && change > limit) || (change === null && result.source !== 'buybox')) {
+    const neverPriced = !observed.has(`${product.table}:${product.id}`);
+    const ratio = baseline > 0 ? result.price_aud / baseline : 0;
+    const firstPriceOk = neverPriced && result.source === 'buybox' &&
+      ratio >= SEED_BAND.min && ratio <= SEED_BAND.max;
+    if (!firstPriceOk && ((change !== null && change > limit) || (change === null && result.source !== 'buybox'))) {
       suspect++;
       console.warn(
         change === null
@@ -249,7 +270,8 @@ async function main() {
     }
 
     // Log significant price changes to changelog
-    if (oldPrice > 0 && Math.abs(result.price_aud - oldPrice) > 1) {
+    // A first real price replacing a seeded one isn't a price change.
+    if (!neverPriced && oldPrice > 0 && Math.abs(result.price_aud - oldPrice) > 1) {
       priceChanges++;
       const { error: logErr } = await supabase.from('changelog').insert({
         kind: 'price',
