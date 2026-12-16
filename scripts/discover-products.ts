@@ -80,15 +80,23 @@ const SUBREDDITS = ['RunningShoeGeeks', 'trailrunning', 'running', 'ultrarunning
 
 // New releases across all three categories. keywordClassify() sorts each
 // hit into shoes / vests / gels.
+// Brand-led searches surface performance models; generic "running shoes"
+// searches mostly return budget, kids' and lifestyle shoes. A different
+// slice runs each day (see todaysSearches) to keep Amazon requests low.
 const AMAZON_SEARCHES = [
-  'running shoes new release',
-  'trail running shoes new',
-  'carbon plate running shoes',
-  'trail running vest hydration',
-  'running hydration vest new',
-  'energy gel running',
-  'running energy chews',
+  'HOKA running shoes', 'Nike running shoes men', 'ASICS running shoes',
+  'Brooks running shoes', 'Saucony running shoes', 'New Balance FuelCell',
+  'On running shoes', 'Adidas Adizero', 'Salomon trail running shoes',
+  'Mizuno running shoes', 'Altra running shoes', 'Puma Nitro running shoes',
+  'carbon plate racing shoes', 'trail running shoes',
+  'trail running vest', 'running hydration vest',
+  'energy gel running', 'running energy chews', 'electrolyte drink mix running',
 ];
+
+function todaysSearches(n = 7): string[] {
+  const day = Math.floor(Date.now() / 86_400_000);
+  return Array.from({ length: n }, (_, i) => AMAZON_SEARCHES[(day * n + i) % AMAZON_SEARCHES.length]);
+}
 
 // ── Types ──────────────────────────────────────────────────────────
 
@@ -114,7 +122,7 @@ interface ValidatedProduct {
 }
 
 interface ExtractedSpecs {
-  our_rating: number;
+  our_rating: number | null; // null = model gave no rating; never publish with a made-up score
   tagline: string;
   spec_confidence: number;
   // shoes
@@ -340,7 +348,7 @@ export async function discoverFromReddit(): Promise<RawDiscovery[]> {
 }
 
 // Words in Amazon titles that aren't part of the model name.
-const AMAZON_NOISE = /\b(?:men'?s|mens|women'?s|womens|unisex|adult|kids'?|running|trail|road|shoes?|sneakers?|trainers?|athletic|sports?|hydration|vests?|packs?|energy|gels?|chews?|new|release|lightweight|cushioned|comfortable|comfort|casual|lifestyle|performance|walking|hiking|gym|and|with|for)\b/gi;
+const AMAZON_NOISE = /\b(?:men'?s|mens|women'?s|womens|unisex|adult|kids'?|running|trail|road|shoes?|sneakers?|trainers?|athletic|sports?|hydration|vests?|packs?|energy|gels?|chews?|new|release|lightweight|cushioned|comfortable|comfort|casual|lifestyle|performance|walking|hiking|gym|man|woman|men|women|and|with|for)\b/gi;
 
 /**
  * Brand and model from an Amazon result title such as "Men's Fresh Foam X
@@ -348,10 +356,14 @@ const AMAZON_NOISE = /\b(?:men'?s|mens|women'?s|womens|unisex|adult|kids'?|runni
  * colour and pack size follow it) and drops generic words.
  */
 export function amazonProductName(title: string): { brand: string; model: string; raw_name: string } | null {
-  const head = title.split(/\s*(?:,|\||\(|\[|\s-\s|\s–\s|\b(?:box|pack|case) of\b|\bcompatible\b|\b\d+\s*x\s)\s*/i)[0];
+  // Amazon sometimes runs words together ("Clifton 10Sneaker", "Bondi 9 SneakerMan").
+  const unglued = title.replace(/([a-z0-9])(Sneakers?|Shoes?|Running|Trainers?|Man|Woman|Mens?|Womens?)\b/g, '$1 $2');
+  const head = unglued.split(/\s*(?:,|\||\(|\[|\s-\s|\s–\s|\b(?:box|pack|case) of\b|\bcompatible\b|\b\d+\s*x\s)\s*/i)[0];
   const found = extractProductName(head.replace(/\b(?:men'?s|mens|women'?s|womens|unisex)\b/gi, ' '));
   if (!found) return null;
-  const model = found.model.replace(AMAZON_NOISE, ' ').replace(/\s+/g, ' ').trim();
+  const model = found.model.replace(AMAZON_NOISE, ' ').replace(/\s+/g, ' ').trim()
+    // "BLOKS" -> "Bloks"; short codes like GTX or PF30 stay as they are.
+    .replace(/\b[A-Z]{4,}\b/g, (w) => w[0] + w.slice(1).toLowerCase());
   // Needs a real name, not just a product code or a lone word like "Pro".
   if (model.length < 3 || !/[a-z]{3}/i.test(model)) return null;
   return { brand: found.brand, model, raw_name: `${found.brand} ${model}` };
@@ -361,7 +373,7 @@ export async function discoverFromAmazon(): Promise<RawDiscovery[]> {
   const results: RawDiscovery[] = [];
   const seen = new Set<string>();
 
-  for (const query of AMAZON_SEARCHES) {
+  for (const query of todaysSearches()) {
     await sleep(DELAY);
     const page = await fetchAmazonPage(`https://${AMAZON_BASE}/s?k=${encodeURIComponent(query)}`);
     if (page.status !== 'ok') {
@@ -398,25 +410,74 @@ export async function discoverFromAmazon(): Promise<RawDiscovery[]> {
 
 // ── Phase 2: Deduplication ────────────────────────────────────────
 
-async function getExistingSlugs(): Promise<{ exact: Set<string>; normalized: Map<string, string> }> {
+// Different names for the same brand, mapped to the name our slugs use.
+const KEY_BRAND_ALIASES: Array<[RegExp, string]> = [
+  [/\bscience in sport\b/g, 'sis'],
+  [/\bgu energy( labs)?\b/g, 'gu'],
+  [/\bprecision fuel (and )?hydration\b/g, 'precision fuel'],
+  [/\bprecision hydration\b/g, 'precision fuel'],
+  [/\bclif bar( and company)?\b/g, 'clif'],
+  [/\bskratch labs\b/g, 'skratch'],
+  [/\bthe north face\b/g, 'tnf'],
+  [/\btopo athletic\b/g, 'topo'],
+];
+// The brand name and slug prefix the site already uses for brands that go by
+// several names, so new products sit next to the existing ones.
+const CANONICAL_BRANDS: Array<[RegExp, string, string]> = [
+  [/^(science in sport|sis)\b/i, 'SiS', 'sis'],
+  [/^gu( energy)?( labs)?$/i, 'GU Energy', 'gu'],
+  [/^precision (fuel|hydration)\b/i, 'Precision Fuel', 'precision-fuel'],
+  [/^clif( bar)?\b/i, 'Clif', 'clif'],
+  [/^skratch( labs)?$/i, 'Skratch Labs', 'skratch'],
+  [/^topo( athletic)?$/i, 'Topo Athletic', 'topo'],
+];
+
+function canonicalBrand(raw: string): { display: string; slug: string } {
+  const b = raw.replace(/\s*\([^)]*\)\s*/g, ' ').replace(/&/g, 'and').replace(/\s+/g, ' ').trim();
+  for (const [re, display, slug] of CANONICAL_BRANDS) if (re.test(b)) return { display, slug };
+  return { display: raw.replace(/\s*\([^)]*\)\s*/g, ' ').trim(), slug: b };
+}
+
+// Words that don't tell two products apart ("GU Energy Original Gel" = "GU Original Gel").
+const FILLER_TOKENS = new Set(['energy', 'labs', 'nutrition', 'original', 'gel', 'gels', 'dual', 'source', 'endurance', 'running', 'shoe', 'shoes', 'mens', 'men', 'womens', 'the', 'and', 'co', 'company']);
+
+/** Brand-alias-aware, order-independent key for a product name or slug. */
+export function productKey(name: string): string {
+  let t = name.toLowerCase().replace(/&/g, ' and ').replace(/['’]/g, '').replace(/[^a-z0-9]+/g, ' ');
+  for (const [re, to] of KEY_BRAND_ALIASES) t = t.replace(re, to);
+  t = t.replace(/\b(caffeine|caffeinated|caff)\b/g, 'caf');
+  t = t.replace(/\b([a-z]{1,3}) (\d+)\b/g, '$1$2'); // "PF 30" = "PF30"
+  const tokens = t.split(' ').filter(w => w && !FILLER_TOKENS.has(w));
+  return [...new Set(tokens)].sort().join(' ');
+}
+
+type ExistingProducts = { exact: Set<string>; normalized: Map<string, string>; keys: Map<string, string> };
+
+async function getExistingSlugs(): Promise<ExistingProducts> {
   const exact = new Set<string>();
   const normalized = new Map<string, string>();
+  const keys = new Map<string, string>();
   const normalize = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 
+  // Unpublished rows count too: their slugs are taken.
   for (const table of ['shoes', 'vests', 'gels'] as const) {
-    const { data } = await supabase.from(table).select('slug').eq('published', true);
+    const { data, error } = await supabase.from(table).select('slug');
+    if (error) throw new Error(`loading ${table} slugs: ${error.message}`);
     for (const row of data ?? []) {
       exact.add(row.slug);
       normalized.set(normalize(row.slug), row.slug);
+      keys.set(productKey(row.slug.replace(/-/g, ' ')), row.slug);
     }
   }
-  return { exact, normalized };
+  return { exact, normalized, keys };
 }
 
-function isDuplicate(slug: string, existing: { exact: Set<string>; normalized: Map<string, string> }): string | null {
+function isDuplicate(slug: string, existing: ExistingProducts): string | null {
   if (existing.exact.has(slug)) return 'exact match';
   const norm = slug.toLowerCase().replace(/[^a-z0-9]/g, '');
   if (existing.normalized.has(norm)) return `normalized match: ${existing.normalized.get(norm)}`;
+  const key = productKey(slug.replace(/-/g, ' '));
+  if (existing.keys.has(key)) return `same product: ${existing.keys.get(key)}`;
   // Near-match check
   for (const [n, orig] of existing.normalized) {
     if (Math.abs(n.length - norm.length) <= 3 && levenshtein(norm, n) < 3) {
@@ -432,19 +493,23 @@ async function validateProduct(r: RawDiscovery): Promise<ValidatedProduct | null
   const slug = slugify(r.brand, r.model);
   const hint = r.table_hint ? `It appears to be a running ${r.table_hint}. ` : '';
 
-  const prompt = `You are a running gear product validator. Determine if this is a real, commercially-released running product.
+  const prompt = `You are a running gear product validator for a site that reviews performance running gear. Decide whether this is a real, commercially-released product that belongs on it.
+
+Accept: adult running shoes (road, trail, racing), running hydration vests/packs, and running fuel (gels, chews, drink mixes).
+Reject (is_real=false): kids'/youth models, hiking or walking shoes and boots (unless sold as trail running shoes), lifestyle/casual sneakers, gym, tennis or court shoes, apparel, accessories, and entry-level budget models sold mainly as everyday sneakers.
 
 Product name: ${r.raw_name}
 Source: ${r.source}
 ${hint}
 
 Reply in JSON only:
-{"is_real":true/false,"brand":"corrected brand","model":"corrected model","type":"shoe|vest|gel","confidence":0.0-1.0,"reasoning":"one sentence"}`;
+{"is_real":true/false,"brand":"corrected brand","model":"corrected model without gender, colour or size","type":"shoe|vest|gel","confidence":0.0-1.0,"reasoning":"one sentence"}`;
 
   try {
     const response = await ai.chat.completions.create({
       model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
-      max_tokens: 300,
+      max_tokens: 400,
+      response_format: { type: 'json_object' },
       temperature: 0.1,
       messages: [{ role: 'user', content: prompt }],
     });
@@ -456,16 +521,19 @@ Reply in JSON only:
     const parsed = JSON.parse(jsonMatch[0]);
     if (!parsed.is_real || parsed.confidence < 0.5) return null;
 
+    const brand = canonicalBrand(parsed.brand || r.brand);
+    const model = String(parsed.model || r.model).replace(/^\s*\(sis\)\s*/i, '');
     return {
-      brand: parsed.brand || r.brand,
-      model: parsed.model || r.model,
+      brand: brand.display,
+      model,
       table: parsed.type === 'shoe' ? 'shoes' : parsed.type === 'vest' ? 'vests' : 'gels',
-      slug: slugify(parsed.brand || r.brand, parsed.model || r.model),
+      slug: slugify(brand.slug, model),
       is_real: true,
       confidence: parsed.confidence || 0.7,
       reasoning: parsed.reasoning || '',
     };
-  } catch {
+  } catch (e) {
+    console.warn(`      ! validate ${r.brand} ${r.model}: ${e instanceof Error ? e.message : e}`);
     return null;
   }
 }
@@ -474,9 +542,9 @@ Reply in JSON only:
 
 async function extractSpecs(v: ValidatedProduct): Promise<ExtractedSpecs | null> {
   const fieldSets: Record<string, string> = {
-    shoes: `discipline (trail/road/hyrox/track/road-to-trail/parkrun), drop_mm, weight_g, stack_heel_mm, stack_forefoot_mm, carbon_plate (true/false), price_usd, terrain (short), tagline (under 30 chars), our_rating (1-10 based on community & reviewer consensus)`,
-    vests: `capacity_l, weight_g, price_usd, utmb_compliant (true/false), soft_flask_included (true/false), front_pockets, back_pockets, tagline (under 30 chars), our_rating (1-10 based on community & reviewer consensus)`,
-    gels: `carbs_per_serving_g, sodium_mg, caffeine_mg, calories, price_per_serving, format (gel/chew/drink/bar/waffle/solid), real_food (true/false), tagline (under 30 chars), our_rating (1-10 based on community & reviewer consensus)`,
+    shoes: `discipline (trail/road/hyrox/track/road-to-trail/parkrun), drop_mm, weight_g, stack_heel_mm, stack_forefoot_mm, carbon_plate (true/false), price_usd, terrain (short), tagline (under 30 chars), our_rating (1.0-10.0 with one decimal, from community & reviewer consensus: 7.0 is an average product, 9+ only for category leaders; don't default to a round number)`,
+    vests: `capacity_l, weight_g, price_usd, utmb_compliant (true/false), soft_flask_included (true/false), front_pockets, back_pockets, tagline (under 30 chars), our_rating (1.0-10.0 with one decimal, from community & reviewer consensus: 7.0 is an average product, 9+ only for category leaders; don't default to a round number)`,
+    gels: `carbs_per_serving_g, sodium_mg, caffeine_mg, calories, price_per_serving, format (gel/chew/drink/bar/waffle/solid), real_food (true/false), tagline (under 30 chars), our_rating (1.0-10.0 with one decimal, from community & reviewer consensus: 7.0 is an average product, 9+ only for category leaders; don't default to a round number)`,
   };
 
   const prompt = `You are extracting structured specifications from your training data. For ${v.brand} ${v.model} (${v.table}), extract these fields using your knowledge of product specs, reviews, and manufacturer data.
@@ -486,19 +554,21 @@ Fields: ${fieldSets[v.table]}
 
 Where uncertain, use null. Do NOT guess values. Only return specs you're confident about.
 
-Reply in JSON only with these exact keys.`;
+Reply with a single JSON object whose keys are exactly the field names above (numbers as plain numbers, no units; unknown values as null). No comments, no code fences.`;
 
+  let text = '';
   try {
     const response = await ai.chat.completions.create({
       model: process.env.DEEPSEEK_MODEL ?? 'deepseek-flash',
-      max_tokens: 500,
+      max_tokens: 4000, // flash spends tokens reasoning before the JSON
       temperature: 0.1,
+      response_format: { type: 'json_object' },
       messages: [{ role: 'user', content: prompt }],
     });
 
-    const text = response.choices[0].message.content || '';
+    text = response.choices[0].message.content || '';
     const jsonMatch = text.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) return null;
+    if (!jsonMatch) throw new Error(`no JSON object in reply (finish_reason=${response.choices[0].finish_reason})`);
 
     const s = JSON.parse(jsonMatch[0]);
 
@@ -512,7 +582,7 @@ Reply in JSON only with these exact keys.`;
     }
 
     return {
-      our_rating: typeof s.our_rating === 'number' ? Math.min(10, Math.max(1, s.our_rating)) : 4.0,
+      our_rating: typeof s.our_rating === 'number' ? Math.min(10, Math.max(1, s.our_rating)) : null,
       tagline: typeof s.tagline === 'string' ? s.tagline : '',
       spec_confidence: total > 0 ? filled / total : 0.3,
       // shoes
@@ -539,7 +609,10 @@ Reply in JSON only with these exact keys.`;
       format: s.format || undefined,
       real_food: typeof s.real_food === 'boolean' ? s.real_food : undefined,
     };
-  } catch {
+  } catch (e) {
+    // Log why, with the start of the reply, so a failing run is debuggable.
+    console.warn(`      ! specs ${v.brand} ${v.model}: ${e instanceof Error ? e.message : e}`);
+    if (text) console.warn(`        reply: ${text.slice(0, 300).replace(/\s+/g, ' ')}`);
     return null;
   }
 }
@@ -834,10 +907,12 @@ async function main() {
   const existing = await getExistingSlugs();
   console.log(`   ${existing.exact.size} existing slugs in DB`);
 
+  const seenKeys = new Set<string>();
   const novel = discoveries.filter(d => {
     const slug = slugify(d.brand, d.model);
-    const dup = isDuplicate(slug, existing);
-    if (dup) { run.deduplicated++; return false; }
+    const key = productKey(`${d.brand} ${d.model}`);
+    if (isDuplicate(slug, existing) || seenKeys.has(key)) { run.deduplicated++; return false; }
+    seenKeys.add(key);
     return true;
   });
   console.log(`   ${novel.length} novel candidates\n`);
@@ -859,7 +934,13 @@ async function main() {
     process.stdout.write(`   ${d.raw_name} ... `);
     await sleep(DELAY);
     const v = await validateProduct(d);
-    if (v && v.confidence >= minConfidence) {
+    // The validator may clean up the name, so check for duplicates again.
+    const dupAfter = v ? isDuplicate(v.slug, existing) : null;
+    const keyAfter = v ? productKey(`${v.brand} ${v.model}`) : '';
+    if (v && (dupAfter || validated.some(x => productKey(`${x.v.brand} ${x.v.model}`) === keyAfter))) {
+      run.deduplicated++;
+      console.log(`✗ duplicate (${dupAfter ?? 'already in this batch'})`);
+    } else if (v && v.confidence >= minConfidence) {
       run.validated++;
       validated.push({ v, discovery: d });
       console.log(`✓ ${v.table} (${(v.confidence * 100).toFixed(0)}%)`);
@@ -879,7 +960,10 @@ async function main() {
     process.stdout.write(`   ${v.brand} ${v.model} ... `);
     await sleep(DELAY);
     const specs = await extractSpecs(v);
-    if (specs && meetsMinSpecs(specs, v.table)) {
+    if (specs && specs.our_rating === null) {
+      console.log('⚠ no rating in reply — queued for review');
+      pendingReview.push({ v, discovery, specs, reason: 'no rating' });
+    } else if (specs && meetsMinSpecs(specs, v.table)) {
       run.specs_extracted++;
       withSpecs.push({ v, discovery, specs });
       console.log(`✓ ${(specs.spec_confidence * 100).toFixed(0)}% spec coverage · rating ${specs.our_rating}/10`);
@@ -892,6 +976,10 @@ async function main() {
     }
   }
   console.log(`   ${run.specs_extracted} with specs\n`);
+  if (validated.length > 0 && withSpecs.length === 0 && pendingReview.length === 0) {
+    // Every extraction failed: that's a bug or an API problem, not a quiet day.
+    throw new Error(`spec extraction failed for all ${validated.length} validated products — see warnings above`);
+  }
 
   // ── Phase 5: Amazon Enrichment ─────────────────────────────────
   console.log('── Phase 5: Amazon Enrichment ──');
