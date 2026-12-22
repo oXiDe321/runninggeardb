@@ -60,7 +60,15 @@ interface PriceRow {
   product_id: string;
   price_usd: number | null;
   in_stock: boolean | null;
+  stock_label: string | null;
 }
+
+// A rejected reading is remembered in stock_label as "unconfirmed:<price>".
+// The site stops showing that row's old price, and if the next run reads the
+// same price again it is accepted: two matching reads are a real change
+// (a sale ending), not a misread.
+const UNCONFIRMED = 'unconfirmed:';
+const CONFIRM_TOLERANCE = 0.05;
 
 /** Published products that have an Amazon AU link. */
 async function loadProducts(): Promise<Product[]> {
@@ -103,7 +111,7 @@ async function main() {
 
   const { data: priceRows, error: priceRowsErr } = await supabase
     .from('retailer_prices')
-    .select('id, product_table, product_id, price_usd, in_stock')
+    .select('id, product_table, product_id, price_usd, in_stock, stock_label')
     .eq('retailer', 'amazon');
   if (priceRowsErr) {
     throw new Error(`could not load retailer_prices: ${priceRowsErr.message}`);
@@ -216,8 +224,24 @@ async function main() {
     const ratio = baseline > 0 ? result.price_aud / baseline : 0;
     const firstPriceOk = neverPriced && result.source === 'buybox' &&
       ratio >= SEED_BAND.min && ratio <= SEED_BAND.max;
-    if (!firstPriceOk && ((change !== null && change > limit) || (change === null && result.source !== 'buybox'))) {
+    const pending = existing?.stock_label?.startsWith(UNCONFIRMED)
+      ? Number(existing.stock_label.slice(UNCONFIRMED.length))
+      : 0;
+    const confirmed = pending > 0 && result.source === 'buybox' &&
+      Math.abs(result.price_aud - pending) / pending <= CONFIRM_TOLERANCE;
+    if (confirmed) {
+      console.log(`   ✓ ${name}: A$${result.price_aud.toFixed(0)} read again, accepting it`);
+    }
+    if (!firstPriceOk && !confirmed && ((change !== null && change > limit) || (change === null && result.source !== 'buybox'))) {
       suspect++;
+      if (existing) {
+        // Hide the old price on the site until a second reading confirms the new one.
+        const { error: holdErr } = await supabase
+          .from('retailer_prices')
+          .update({ stock_label: `${UNCONFIRMED}${result.price_aud.toFixed(2)}` })
+          .eq('id', existing.id);
+        if (holdErr) console.warn(`   ! ${name}: could not mark unconfirmed: ${holdErr.message}`);
+      }
       console.warn(
         change === null
           ? `   ? ${name}: ignoring A$${result.price_aud.toFixed(0)} (via ${result.source}, nothing to compare with)`
