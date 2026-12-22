@@ -46,10 +46,14 @@ export interface Deal {
  * 90-day high or its MSRP. Gels store a per-serving MSRP, so only their
  * price history is used.
  */
+const STALE_DEAL_MS = 3 * 24 * 60 * 60 * 1000;
+
 export function findDeals(products: ProductPrice[], minPct = 10): Deal[] {
   const deals: Deal[] = [];
   for (const p of products) {
     if (p.current_price == null) continue;
+    // Don't advertise a sale price that hasn't been checked for days.
+    if (!p.last_checked || Date.now() - Date.parse(p.last_checked) > STALE_DEAL_MS) continue;
     const refs = [p.high_90d, p.kind === 'gel' ? null : p.msrp].filter(
       (x): x is number => x != null && x > 0,
     );
@@ -79,7 +83,7 @@ export async function getAllProductPrices(): Promise<ProductPrice[]> {
   // Fetch current retailer prices (distinct, lowest per product)
   const { data: retailerPrices } = await supabase
     .from('retailer_prices')
-    .select('product_table, product_id, retailer, price_usd, checked_at')
+    .select('product_table, product_id, retailer, price_usd, checked_at, stock_label')
     .eq('in_stock', true)
     .order('price_usd', { ascending: true });
 
@@ -95,6 +99,9 @@ export async function getAllProductPrices(): Promise<ProductPrice[]> {
   // Index retailer prices by product_table + product_id
   const rpMap = new Map<string, { prices: { retailer: string; price_usd: number }[]; checked_at: string | null }>();
   for (const rp of retailerPrices ?? []) {
+    // The price check read a very different price last run and is waiting for
+    // a second reading; the stored price is probably out of date (e.g. a sale ended).
+    if (rp.stock_label?.startsWith('unconfirmed:')) continue;
     const key = `${rp.product_table}:${rp.product_id}`;
     const entry = rpMap.get(key);
     if (entry) {
