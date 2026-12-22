@@ -369,8 +369,22 @@ export function amazonProductName(title: string): { brand: string; model: string
   return { brand: found.brand, model, raw_name: `${found.brand} ${model}` };
 }
 
+// Shoes for other sports that turn up in brand searches (New Balance's
+// "FuelCell" range includes baseball, softball and tennis shoes).
+const NOT_RUNNING = /\b(baseball|softball|tennis|golf|cricket|football|soccer|rugby|basketball|volleyball|pickleball|padel|squash|badminton|netball|cleats?|turf|court|walking|hiking|boots?|slides?|sandals?|slippers?|kids|youth|toddler|junior|grade school|lifestyle)\b/i;
+
+/** Round-robin: first result of each search, then the second of each, ... */
+export function interleave<T>(lists: T[][]): T[] {
+  const out: T[] = [];
+  for (let i = 0; lists.some(l => i < l.length); i++) {
+    for (const l of lists) if (i < l.length) out.push(l[i]);
+  }
+  return out;
+}
+
 export async function discoverFromAmazon(): Promise<RawDiscovery[]> {
-  const results: RawDiscovery[] = [];
+  const perSearch: RawDiscovery[][] = [];
+  let offSport = 0;
   const seen = new Set<string>();
 
   for (const query of todaysSearches()) {
@@ -389,9 +403,12 @@ export async function discoverFromAmazon(): Promise<RawDiscovery[]> {
       console.warn(`   ⚠ Amazon "${query}": no result cards parsed (markup change?)`);
       continue;
     }
+    const results: RawDiscovery[] = [];
+    perSearch.push(results);
     for (const { asin, title } of cards) {
       if (seen.has(asin)) continue;
       seen.add(asin);
+      if (NOT_RUNNING.test(title)) { offSport++; continue; }
       const extracted = amazonProductName(title);
       if (!extracted) continue;
       results.push({
@@ -405,7 +422,9 @@ export async function discoverFromAmazon(): Promise<RawDiscovery[]> {
       });
     }
   }
-  return results;
+  if (offSport) console.log(`   Amazon: skipped ${offSport} non-running results (baseball, tennis, kids', ...)`);
+  // Mix searches so one brand's page can't fill the whole validation batch.
+  return interleave(perSearch);
 }
 
 // ── Phase 2: Deduplication ────────────────────────────────────────
